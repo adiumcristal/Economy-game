@@ -1,0 +1,106 @@
+import random
+from resources import Resource
+
+class Plot:
+    """Defines the characteristics of a plot a company can buy."""
+
+    PLOT_ADJECTIVES = [
+        "Emerald", "Silver", "Golden", "Crimson", "Azure",
+        "Ivory", "Amber", "Scarlet", "Violet", "Obsidian",
+        "Crystal", "Velvet", "Silent", "Ancient", "Forgotten",
+        "Hidden", "Eternal", "Distant", "Shattered", "Hollow",
+        "Whispering", "Radiant", "Mystic", "Enchanted", "Twilight",
+        "Midnight", "Sunlit", "Frosted", "Burning", "Frozen",
+        "Blessed", "Cursed", "Sacred", "Forsaken", "Lonely",
+        "Wandering", "Restless", "Serene", "Gentle", "Wild",
+        "Noble", "Royal", "Majestic", "Humble", "Proud",
+        "Luminous", "Shadowed", "Starlit", "Moonlit", "Dreaming",
+        "Sleeping", "Awakened", "Endless", "Timeless", "Nameless",
+        "Mysterious", "Secret", "Lost", "Faraway", "Farflung",
+        "Northern", "Southern", "Eastern", "Western", "Windswept",
+        "Sunken", "Rising", "Fallen", "Indigo", "Cobalt",
+        "Turquoise", "Copper", "Bronze", "Marble", "Onyx",
+        "Jade", "Pearl", "Opal", "Ruby", "Sapphire",
+        "Topaz", "Diamond", "Celestial", "Astral", "Cosmic",
+        "Lunar", "Solar", "Heavenly", "Infernal", "Arcane",
+        "Mystical", "Magical", "Phantom", "Phantasmal", "Ethereal",
+        "Spectral", "Shadowy", "Gloomy", "Misty", "Hazy",
+        "Dusky", "Dawnlit", "Duskfallen", "Stormbound", "Starborn",
+        "Moonbound", "Sunborn", "Iron", "Steel", "Ashen",
+        "Silvered", "Goldentouched", "Wildhearted", "Heartless", "Fearless",
+        "Ageless", "Evergreen", "Everlasting", "Unbroken", "Uncharted",
+        "Untamed", "Unforgotten", "Unseen", "Unspoken", "Unyielding",
+        "Unending", "Quiet", "Still", "Calm", "Peaceful",
+        "Tranquil", "Daring", "Brave", "Valiant", "Fierce",
+        "Mighty", "Grand", "Glorious", "Splendid", "Brilliant",
+        "Shimmering", "Gleaming", "Glowing", "Glittering", "Sparkling",
+        "Pale", "Dark", "Bright", "Deep", "Fair",
+        "Blackened", "Whispered", "Wistful", "Melancholic", "Sorrowful",
+        "Joyful", "Hopeful", "Grim", "Bleak", "Gracious",
+        "Autumnal", "Winterborn", "Summery", "Springtide", "Seasonless",
+        "Verdant", "Sable", "Russet", "Umbral", "Cerulean",
+        "Petrified", "Weathered", "Hallowed", "Wondrous", "Eldritch",
+        "Elder", "Primordial", "Mythic", "Legendary", "Fabled",
+        "Enigmatic", "Curious", "Strange", "Unusual", "Farseeing",
+        "Dreamless", "Dreambound", "Starless", "Lightless", "Boundless",
+        "Limitless", "Weightless", "Breathless", "Evermore", "Lasting",
+        "Last", "First", "Final"
+    ]
+
+    PLOT_NOUNS = [
+        "Fields", "Valley", "Hollow", "Crossing", "Reach",
+        "Domain", "Haven", "Sanctuary", "Retreat", "Refuge",
+        "Kingdom", "Empire", "Realm", "Province", "Territory",
+        "Frontier", "Expanse", "Wilderness", "Outlands", "Marches",
+        "Heights", "Lowlands", "Uplands", "Meadows", "Commons",
+        "Estates", "Holdings", "Acres", "Grounds", "Lands",
+        "Hearth", "Homestead", "Settlement", "Hamlet", "Village",
+        "Township", "District", "Quarter", "Ward", "Enclave",
+        "Sanctum", "Citadel", "Bastion", "Stronghold", "Keep",
+        "Outpost", "Watch", "Station", "Camp", "Hearthland",
+        "Legacy", "Heritage", "Promise", "Fortune", "Destiny",
+        "Glory", "Honor", "Memory", "Silence", "Whisper",
+        "Echo", "Dream", "Wonder", "Mystery", "Mirage",
+        "Illusion", "Vision", "Reverie", "Legend", "Chronicle",
+        "Tale", "Saga", "Myth", "Fable", "Oasis",
+        "Harbor", "Port", "Landing", "Passage", "Gateway",
+        "Threshold", "Junction", "Crossroads", "Corridor", "Pathway",
+        "Trail", "Route", "Way", "Precinct", "Sector",
+        "Region", "Borough", "County", "Shire", "Cantons",
+        "Hold", "Crown", "Throne", "Dynasty", "Inheritance",
+        "Garden", "Orchard", "Grove", "Glade", "Clearing",
+        "Shelter", "Hiding", "Monument", "Memorial", "Landmark",
+        "Relic", "Artifact", "Pinnacle", "Summit", "Crest",
+        "Peak", "Height", "Horizon", "Distance", "Beyond",
+        "Elsewhere", "Unknown", "Beginning", "Ending", "Origin",
+        "Source", "Essence", "Fortress", "Rampart", "Bulwark",
+        "Tower", "Spire", "Palace", "Manor", "Estate",
+        "Hall", "Court", "Chamber", "Gallery", "Atrium",
+        "Vault", "Archive", "Library", "Museum", "Treasury",
+        "Repository", "Market", "Bazaar", "Exchange", "Square",
+        "Plaza", "Hinterland", "Backlands", "Heartland", "Midlands",
+        "Queendom", "Principality", "Duchy", "Federation", "Alliance",
+        "Union", "Republic", "Commonwealth", "Circle", "Order",
+        "Society", "Fellowship", "Whispering", "Silhouette", "Reflection",
+        "Shadow", "Miracle", "Radiance", "Splendor", "Brilliance",
+        "Majesty", "Grandeur", "Solitude", "Serenity", "Tranquility",
+        "Stillness", "Peace", "Wonderland", "Dreamland", "Neverland",
+        "Fairytale", "Afterglow", "Starlight", "Moonlight", "Sunlight",
+        "Twilight", "Aftermath", "Infinity", "Eternity", "Timelessness",
+        "Endlessness", "Forever", "Discovery", "Adventure", "Journey",
+        "Expedition", "Odyssey"
+    ]
+
+
+    def __init__(self, name: str = "", size: int = 10, relief: int = 0,
+                 resources: list[Resource] | None = None,
+                 rng: random.Random | None = None) -> None:
+        if rng is None:
+            rng = random.Random()
+        if name == "":
+            self.name: str = f"{rng.choice(Plot.PLOT_ADJECTIVES)} {rng.choice(Plot.PLOT_NOUNS)}"
+        else:
+            self.name: str = name
+        self.size: int = size
+        self.relief: int = relief
+        self.resources: list[Resource] = resources if resources is not None else []
