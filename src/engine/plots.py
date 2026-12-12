@@ -1,5 +1,5 @@
 import random
-from resources import Resource
+from engine.resources import Resource
 
 class Plot:
     """Defines the characteristics of a plot a company can buy."""

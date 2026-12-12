@@ -1,6 +1,6 @@
 from enum import Enum
 
-from goods import GameGoodType
+from engine.goods import GameGoodType
 
 
 class ResourceType:
