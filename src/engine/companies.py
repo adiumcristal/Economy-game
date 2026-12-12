@@ -1,12 +1,16 @@
 from engine.plots import Plot
+from enum import Enum, auto
 
+class CompanyType(Enum):
+    PLAYER = auto()
+    BOT = auto()
 
 class Company:
     """Defines a company that plays the game."""
 
     counter: int = 0
 
-    def __init__(self, name: str = "", money: int = 1000000, plots: list[Plot] | None = None) -> None:
+    def __init__(self, name: str = "", type: CompanyType = CompanyType.BOT, money: int = 1000000, plots: list[Plot] | None = None) -> None:
 
         if not isinstance(money, int):
             raise Exception("Money must be an integer")
@@ -19,6 +23,7 @@ class Company:
 
         self._money: int = money
         self._plots: list[Plot] = plots if plots is not None else []
+        self.type = type
 
     @property
     def money(self) -> int:

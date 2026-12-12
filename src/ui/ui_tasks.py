@@ -6,3 +6,6 @@ class AskCompanyNames(UITask):
 
     def __init__(self, player_amount):
         self.player_amount = player_amount
+
+class ShowTurn(UITask):
+    """Asks the UI to display the menu of the turn"""

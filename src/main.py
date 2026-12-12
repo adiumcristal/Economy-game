@@ -1,8 +1,5 @@
-from game import *
-from ui.ui import *
+import ui.textual_ui as tui
 
 if __name__ == "__main__":
-    game = Game()
-    ui = GameUI(game)
-
-    ui.run()
+    app = tui.MarketConqueror()
+    app.run()

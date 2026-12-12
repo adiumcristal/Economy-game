@@ -11,13 +11,53 @@ class ResourceType:
         self.good: GameGoodType = good
 
 
-class GameResourceTypes(Enum):
-    """The resources the game has. Each member's value is its ResourceType definition."""
+from enum import Enum, auto
+from pathlib import Path
+import csv
 
-    IRON_ORE = ResourceType("Iron Ore", GameGoodType.IRON)
-    COPPER_ORE = ResourceType("Copper Ore", GameGoodType.COPPER)
-    DIAMOND_ORE = ResourceType("Diamond Ore", GameGoodType.DIAMOND)
-    WILD_COW = ResourceType("Wild Cow", GameGoodType.COW)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+resources_path = PROJECT_ROOT / "info_sheets" / "resources.csv"
+
+
+class GameResourceTypes(Enum):
+    """The resources the game has. Data comes from resources.csv."""
+
+    IRON_ORE = auto()
+    COPPER_ORE = auto()
+    DIAMOND_ORE = auto()
+    WILD_COW = auto()
+
+    @property
+    def resource(self) -> ResourceType:
+        return RESOURCES[self]
+
+
+def load_resources() -> dict[GameResourceTypes, ResourceType]:
+    resources: dict[GameResourceTypes, ResourceType] = {}
+
+    with open(resources_path, "r", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            member = GameResourceTypes[
+                row["Name"].upper().replace(" ", "_")
+            ]
+
+            good = GameGoodType[row["Good"].strip()]
+
+            resources[member] = ResourceType(
+                row["Name"],
+                good
+            )
+
+    missing = set(GameResourceTypes) - resources.keys()
+    if missing:
+        raise ValueError(
+            f"resources.csv is missing: {[m.name for m in missing]}"
+        )
+
+    return resources
+
+
+RESOURCES = load_resources()
 
 
 class Resource:

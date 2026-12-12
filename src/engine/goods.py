@@ -1,5 +1,9 @@
-from enum import Enum
+from enum import Enum, auto
+from pathlib import Path
+import csv
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+goods_path = PROJECT_ROOT / "info_sheets" / "goods.csv"
 
 class GoodType(Enum):
     """Defines the difference between a capital good and a consumer good
@@ -7,8 +11,8 @@ class GoodType(Enum):
     be used to produce other goods).
     """
 
-    CAPITAL = 1
-    CONSUMER = 2
+    CAPITAL = auto()
+    CONSUMER = auto()
 
 
 class Good:
@@ -22,9 +26,29 @@ class Good:
 
 
 class GameGoodType(Enum):
-    """The goods the game has. Each member's value is its Good definition."""
+    """The goods the game has. Data (price, type...) comes from goods.csv."""
 
-    IRON = Good("Iron", 50000, GoodType.CAPITAL)
-    COPPER = Good("Copper", 25000, GoodType.CAPITAL)
-    DIAMOND = Good("Diamond", 200000, GoodType.CAPITAL)
-    COW = Good("Cow", 100000, GoodType.CAPITAL)
+    IRON = auto()
+    COPPER = auto()
+    DIAMOND = auto()
+    COW = auto()
+
+    @property
+    def good(self) -> Good:
+        return GOODS[self]
+
+
+def load_goods() -> dict[GameGoodType, Good]:
+    goods: dict[GameGoodType, Good] = {}
+    with open(goods_path, "r", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            member = GameGoodType[row["Name"].upper().replace(" ", "_")]
+            goods[member] = Good(row["Name"], int(row["Price"]), GoodType[row["Type"]])
+
+    missing = set(GameGoodType) - goods.keys()
+    if missing:
+        raise ValueError(f"goods.csv is missing: {[m.name for m in missing]}")
+    return goods
+
+
+GOODS = load_goods()

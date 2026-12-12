@@ -104,3 +104,12 @@ class Plot:
         self.size: int = size
         self.relief: int = relief
         self.resources: list[Resource] = resources if resources is not None else []
+
+        self.price: int = 500000
+        self._calculate_price()
+
+    def _calculate_price(self) -> None:
+        self.price += self.size*40000
+        for resource in self.resources:
+            self.price += int(resource.resource_type.resource.good.good.base_price*0.8*resource.amount)
+        
