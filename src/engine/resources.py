@@ -31,6 +31,11 @@ class GameResourceTypes(Enum):
     COPPER_ORE = auto()
     DIAMOND_ORE = auto()
     WILD_COW = auto()
+    COAL_SEAM = auto()
+    GOLD_ORE = auto()
+    FOREST = auto()
+    SAND_DUNES = auto()
+    FISH_SHOAL = auto()
 
     @property
     def resource(self) -> ResourceType:

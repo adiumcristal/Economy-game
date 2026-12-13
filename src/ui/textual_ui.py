@@ -8,7 +8,7 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.reactive import reactive
 from textual import events
-from textual.widgets import Header, Footer, Static, Button, Select, Input, TabbedContent, TabPane
+from textual.widgets import Header, Footer, Static, Button, Select, Input, TabbedContent, TabPane, Checkbox
 from textual.containers import Vertical, Horizontal, VerticalScroll, HorizontalScroll, Center, Grid
 
 from typing import cast
@@ -16,7 +16,7 @@ from typing import cast
 from enum import Enum, auto
 from game import Game, GameConfig
 
-from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn
+from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage
 
 from ui.ascii_art import GAME_TITLE, PLAY_TITLE
 from ui.theme import MARKET_DARK
@@ -94,6 +94,11 @@ class CreateGameMenu(Screen):
                     yield Static("Total plots", classes="field_label")
                     yield Input(value="30", type="integer", id="total_plots")
 
+                # Options to test the game. Off by default
+                yield Static("Debugging", classes="detail_title")
+                yield Checkbox("Control bots manually (you play their turns)", id="debug_control_bots")
+                yield Checkbox("See other companies' inventories", id="debug_show_inventories")
+
                 with Horizontal(id="create_game_buttons", classes="form_buttons"):
                     yield Button("Back", id="back")
                     yield Button("Create Game", id="create_game", variant="primary")
@@ -140,6 +145,27 @@ class ChoosePlayerNames(Screen[list[str] | None]):
                     self.notify("Every company needs a name.", severity="error")
             case "back_to_config":
                 self.dismiss(None)  # no names: the game is cancelled
+
+
+def format_features(plot) -> str:
+    """"River · Forest" (empty if the plot has no features)."""
+    return "  ·  ".join(f.name for f in plot.features)
+
+
+def format_feature_boosts(plot) -> list[str]:
+    """One line per feature: "River: Crops +50%, Farm +50%"."""
+    lines = []
+    for feature in plot.features:
+        boosts = ", ".join(f"{member.building.name} +{round(bonus * 100)}%"
+                           for member, bonus in feature.boosts.items())
+        lines.append(f"[b]{feature.name}[/]: {boosts}")
+    return lines
+
+
+def format_boost(plot, building_type) -> str:
+    """" (+75% here)" in green if the plot boosts this building, else ""."""
+    boost = plot.boost_for(building_type)
+    return f"  [$success](+{round(boost * 100)}% here)[/]" if boost else ""
 
 
 def money_line(draft) -> str:
@@ -222,11 +248,12 @@ class TurnScreen(Screen):
                     yield from self._stat("Plots:", str(len(company.plots)))
                     yield from self._stat("Manpower left:", f"{draft.manpower_left} / {company.manpower_per_turn}")
 
-                # 2x2 grid of actions
+                # Grid of actions (2 columns); End turn takes a whole row
                 with Grid(id="turn_actions"):
                     yield Button("Plots/buildings", id="plots")
                     yield Button("Inventory", id="inventory")
                     yield Button("Other companies", id="companies")
+                    yield Button("History", id="history")
                     yield Button("End turn", id="end_turn", variant="primary")
 
         yield Footer()
@@ -249,6 +276,8 @@ class TurnScreen(Screen):
                 self.app.push_screen(InventoryScreen(self.game))
             case "companies":
                 self.app.push_screen(CompaniesScreen(self.game))
+            case "history":
+                self.app.push_screen(HistoryScreen(self.game))
             case "end_turn":
                 event.stop()
                 # Hand this turn's actions to the game thread, which continues
@@ -326,6 +355,8 @@ class PlotsScreen(Screen):
                 yield Static(f"Space {draft.used_space(plot)} / {plot.size} used", classes="plot_meta")
             else:
                 yield Static(f"Size {plot.size}", classes="plot_meta")
+            if plot.features:
+                yield Static(f"[$success]{format_features(plot)}[/]", classes="plot_features")
 
             def left(r):  # units left, counting what you mined this turn
                 return draft.resource_left(r) if kind == "owned" else r.amount
@@ -340,6 +371,7 @@ class PlotsScreen(Screen):
             # button per plot. The button keeps its own plot (PlotButton).
             with Horizontal(classes="plot_footer"):
                 yield Static(resources, classes="plot_resources")
+                yield PlotButton("Info", plot, "info", classes="plot_action info_plot", compact=True)
                 if kind == "owned":
                     yield PlotButton("Build", plot, "build", classes="plot_action build_plot", variant="primary", compact=True)
                     yield PlotButton("Sell", plot, "sell", classes="plot_action sell_plot", variant="error", compact=True)
@@ -412,6 +444,9 @@ class PlotsScreen(Screen):
         plot = event.button.plot  # the plot of the button that was pressed
 
         match event.button.action_name:
+            case "info":
+                self.app.push_screen(PlotInfoDialog(plot))
+                return
             case "buy":
                 if not draft.buy(plot):
                     self.notify("You don't have enough money.", severity="error")
@@ -480,6 +515,64 @@ class BuildingButton(Button):
         super().__init__(label, **kwargs)
         self.building_type = building_type
         self.pending = pending
+
+
+class PlotInfoDialog(ModalScreen[None]):
+    """Everything about a plot: what each feature does to each building,
+    and its resources (what they give and what mining them takes)."""
+
+    def __init__(self, plot: Plot):
+        super().__init__()
+        self.plot = plot
+
+    def compose(self):
+        plot = self.plot
+        with VerticalScroll(id="plot_info", classes="dialog_box") as box:
+            box.border_title = plot.name
+            yield Static(f"Size [b]{plot.size}[/]  ·  Price [b $accent]{format_money(plot.price)}[/]",
+                         classes="form_hint")
+
+            yield Static("Features", classes="detail_title")
+            if not plot.features:
+                yield Static("This plot has no special features.", classes="plots_empty")
+            for feature in plot.features:
+                yield Static(f"[b $success]{feature.name}[/]  [$text-muted](adds {format_money(feature.value)} "
+                             f"to the price)[/]")
+                for member, bonus in feature.boosts.items():
+                    building = member.building
+                    base = format_goods(building.outputs)
+                    boosted = format_goods(Building.output_at(building, 1, bonus))
+                    yield Static(f"   {building.name}: [$success]+{round(bonus * 100)}%[/] production  "
+                                 f"[$text-muted](level 1: {base} → {boosted})[/]", classes="building_line")
+
+            # Total per building, when several features add up
+            boosted_types = {m.building for f in plot.features for m in f.boosts}
+            if len(plot.features) > 1 and boosted_types:
+                yield Static("Total bonus on this plot", classes="detail_title")
+                for building in sorted(boosted_types, key=lambda b: b.name):
+                    yield Static(f"   {building.name}: [$success]+{round(plot.boost_for(building) * 100)}%[/]",
+                                 classes="building_line")
+
+            yield Static("Resources", classes="detail_title")
+            if not plot.resources:
+                yield Static("No resources to mine.", classes="plots_empty")
+            for resource in plot.resources:
+                rtype = resource.resource_type.resource
+                yield Static(f"[b]{rtype.name}[/] ×{resource.amount} → gives {rtype.good.good.name} "
+                             f"({format_money(rtype.good.good.base_price)} base price)")
+                tools = format_tools(rtype.tools) if rtype.tools else "no tools needed"
+                yield Static(f"   Mining: {rtype.manpower} manpower per unit  ·  {tools}", classes="building_line")
+
+            with Horizontal(classes="form_buttons"):
+                yield Button("Close", id="info_close", variant="primary")
+
+    def on_button_pressed(self, event: Button.Pressed):
+        event.stop()
+        self.dismiss(None)
+
+    def on_key(self, event):
+        if event.key == "escape":
+            self.dismiss(None)
 
 
 class UseToolDialog(ModalScreen[str | None]):
@@ -601,6 +694,11 @@ class BuildingsScreen(Screen):
         plot = self.plot
         pending = draft.pending_builds(plot)
         column.border_title = f"Buildings on this plot ({len(plot.buildings) + len(pending)})"
+        if plot.features:
+            with Vertical(classes="plot_card features_card"):
+                yield Static("Plot features", classes="plot_name")
+                for line in format_feature_boosts(plot):
+                    yield Static(line, classes="building_line")
         if not plot.buildings and not pending:
             yield Static("Nothing built here yet.", classes="plots_empty")
         for building in plot.buildings:
@@ -663,7 +761,9 @@ class BuildingsScreen(Screen):
                 meta += "  ·  [b $text-muted]Inactive[/]"
             yield Static(meta, classes="plot_meta")
             yield Static(f"Inputs:   {format_goods(building.building_type.inputs)}", classes="building_line")
-            yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level))}"
+            boost = self.game_app.turn_draft.boost(self.plot, building.building_type)
+            yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level, boost))}"
+                         f"{format_boost(self.plot, building.building_type)}"
                          f"{'  (autosell)' if autosell else ''}", classes="building_line")
             if building.under_construction:
                 return
@@ -689,7 +789,8 @@ class BuildingsScreen(Screen):
             yield Static(meta, classes="plot_meta")
             yield Static(f"Manpower: [b]{action.manpower}[/] of {action.cost} this turn", classes="building_line")
             yield Static(f"Inputs:   {format_goods(building_type.inputs)}", classes="building_line")
-            yield Static(f"Outputs:  {format_goods(building_type.outputs)}", classes="building_line")
+            yield Static(f"Outputs:  {format_goods(Building.output_at(building_type, 1, self.game_app.turn_draft.boost(self.plot, building_type)))}"
+                         f"{format_boost(self.plot, building_type)}", classes="building_line")
             with Horizontal(classes="plot_footer"):
                 yield Static("", classes="plot_resources")
                 yield BuildingButton("Cancel", pending=action, classes="plot_action cancel_plot", compact=True)
@@ -712,7 +813,8 @@ class BuildingsScreen(Screen):
             yield Static(f"Materials:  {format_materials(building_type.materials, self.game_app.turn_draft.company)}", classes="building_line")
             yield Static(f"Tools:      {format_tools(building_type.tools)}", classes="building_line")
             yield Static(f"Inputs:     {format_goods(building_type.inputs)}", classes="building_line")
-            yield Static(f"Outputs:    {format_goods(building_type.outputs)}", classes="building_line")
+            yield Static(f"Outputs:    {format_goods(Building.output_at(building_type, 1, self.game_app.turn_draft.boost(self.plot, building_type)))}"
+                         f"{format_boost(self.plot, building_type)}", classes="building_line")
             with Horizontal(classes="plot_footer"):
                 problem = self.game_app.turn_draft.build_problem(self.plot, building_type)
                 hint = f"[$error]{problem}[/]" if problem else ""
@@ -964,7 +1066,8 @@ class TradeRow(Horizontal):
         yield Static(self._total_text(), classes="trade_total")
         selling = self.mode in ("sell", "sell_shares")
         label = self.label or ("Sell" if selling else "Buy")
-        style = "sell_plot" if selling else "buy_plot"
+        # Green to buy, red to sell, blue for other actions (Mine)
+        style = "sell_plot" if selling else ("build_plot" if self.mode == "mine" else "buy_plot")
         yield Button(label, classes=f"plot_action {style}", compact=True)
 
     @property
@@ -1254,7 +1357,16 @@ class CompaniesScreen(Screen):
                 yield TradeRow(None, "sell_shares", 0, maximum=mine, order=company,
                                total_fn=lambda p: draft.shares_price(company, p), label="Sell")
 
-        # Plots (with their buildings; no inventory)
+        # Inventory: only with the debug option
+        if self.game.game_config.debug_show_inventories:
+            with Vertical(classes="plot_card debug_card"):
+                with Horizontal(classes="plot_header"):
+                    yield Static("Inventory  [$warning](debug)[/]", classes="plot_name")
+                    yield Static(f"Money {format_money(company.money)}", classes="plot_price")
+                goods = "  ·  ".join(f"{g.good.name} ×{n}" for g, n in company.inventory.items()) or "—"
+                yield Static(goods, classes="building_line")
+
+        # Plots (with their buildings)
         yield Static(f"Plots ({len(company.plots)})", classes="detail_title")
         for plot in company.plots:
             with Vertical(classes="plot_card owned"):
@@ -1262,6 +1374,8 @@ class CompaniesScreen(Screen):
                     yield Static(plot.name, classes="plot_name")
                     yield Static(f"Value {format_money(plot.price)}", classes="plot_price")
                 yield Static(f"Size {plot.size}", classes="plot_meta")
+                if plot.features:
+                    yield Static(f"Features:   [$success]{format_features(plot)}[/]", classes="building_line")
                 if plot.resources:
                     resources = "  ·  ".join(f"{r.resource_type.resource.name} ×{r.amount}" for r in plot.resources)
                 else:
@@ -1300,6 +1414,35 @@ class CompaniesScreen(Screen):
             self.notify(error, severity="error")
             return
         await self.reload()
+
+
+class HistoryScreen(Screen):
+    """The latest important events (for now, investments), newest first."""
+
+    MAX_EVENTS = 100
+
+    def __init__(self, game: Game):
+        super().__init__()
+        self.game = game
+
+    def compose(self):
+        events = list(reversed(self.game.history))[:self.MAX_EVENTS]
+        yield Header()
+        with Horizontal(id="history_columns"):
+            with VerticalScroll(classes="plots_column") as column:
+                column.border_title = f"History ({len(self.game.history)} events)"
+                if not events:
+                    yield Static("Nothing important has happened yet.", classes="plots_empty")
+                for event in events:
+                    with Vertical(classes="plot_card history_event"):
+                        with Horizontal(classes="plot_header"):
+                            yield Static(event.text, classes="plot_name")
+                            yield Static(f"Turn {event.turn}", classes="plot_price")
+        with Horizontal(id="plots_bar"):
+            yield Static(f"Now: turn [b $accent]{self.game.total_turns + 1}[/]", id="bar_status",
+                         classes="bar_section")
+            yield Button("Back", id="back")
+        yield Footer()
 
 
 class MarketConqueror(App):
@@ -1382,6 +1525,8 @@ class MarketConqueror(App):
             cast(int, selects["Bot level"].value),
             numbers["Starting money"],
             numbers["Total plots"],
+            debug_control_bots=screen.query_one("#debug_control_bots", Checkbox).value,
+            debug_show_inventories=screen.query_one("#debug_show_inventories", Checkbox).value,
         )
         self._run_game(cast(int, selects["Players"].value), cast(int, selects["Bots"].value), config)
 
@@ -1445,6 +1590,9 @@ class MarketConqueror(App):
             return self._ask_company_names(task)
         if isinstance(task, ShowTurn):
             return self._show_turn(task)
+        if isinstance(task, ShowMessage):
+            self.call_from_thread(self.notify, task.text, title=task.title, timeout=6)
+            return None
         raise ValueError(f"Unknown UI task: {task!r}")
 
     def _ask_company_names(self, task: AskCompanyNames):

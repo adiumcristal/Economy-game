@@ -9,3 +9,10 @@ class AskCompanyNames(UITask):
 
 class ShowTurn(UITask):
     """Asks the UI to display the menu of the turn"""
+
+class ShowMessage(UITask):
+    """Asks the UI to show a short message (e.g. a bot's investment)."""
+
+    def __init__(self, title: str, text: str):
+        self.title = title
+        self.text = text

@@ -12,6 +12,8 @@ from engine.companies import *
 from engine.resources import GameResourceTypes, Resource
 from engine.buildings import Building, GameBuildingTypes, round_half_up
 from engine.market import Market
+from bot import Bot, set_bot_advantages
+from ui.turn_draft import TurnDraft
 
 import random
 
@@ -26,6 +28,17 @@ class GameConfig:
     bot_dificulty: int = 3
     starting_money: int = 300000
     total_plots: int = 30
+    # Debug options (create game screen)
+    debug_control_bots: bool = False      # you play the bots' turns
+    debug_show_inventories: bool = False  # see other companies' goods
+
+
+@dataclass
+class HistoryEvent:
+    """Something important that happened (for the History screen)."""
+
+    turn: int
+    text: str
 
 
 class Game:
@@ -123,6 +136,7 @@ class Game:
         self.game_ui = game_ui
 
         game_rng = random.Random()
+        self.rng = game_rng
 
         if game_config is None:
             game_config = GameConfig()
@@ -139,17 +153,19 @@ class Game:
         self.companies:list[Company] = []
 
         for name in company_names[0].names:
-            starting_plot = Plot(name=f"{name}'s fields", size=10, relief=0, resources= None, rng=game_rng)
+            starting_plot = Plot(name=f"{name}'s fields", size=10, relief=0, resources= None, rng=game_rng, features=[])
             # Every player starts with a Crops building on their first plot (bots too, below)
             starting_plot.buildings.append(Building(GameBuildingTypes.CROPS.building))
             self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=self.game_config.starting_money, plots=[starting_plot]))
         for bot in range(bot_amount):
             new_company_name = random.choice(self.COMPANY_NAMES)
             new_company_suffix = random.choice(self.COMPANY_SUFFIXES)
-            starting_plot = Plot(name=f"{new_company_name} fields", size=10, relief=0, resources= None, rng=game_rng)
+            starting_plot = Plot(name=f"{new_company_name} fields", size=10, relief=0, resources= None, rng=game_rng, features=[])
             # Bots also start with a Crops building on their first plot
             starting_plot.buildings.append(Building(GameBuildingTypes.CROPS.building))
-            self.companies.append(Company(name=f"{new_company_name} {new_company_suffix}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=[starting_plot]))
+            bot = Company(name=f"{new_company_name} {new_company_suffix}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=[starting_plot])
+            set_bot_advantages(bot, self.game_config.bot_dificulty)
+            self.companies.append(bot)
 
         random.shuffle(self.companies)
 
@@ -168,6 +184,9 @@ class Game:
             self.available_plots.append(new_plot)
 
 
+
+        # Important events, oldest first (see HistoryEvent)
+        self.history: list[HistoryEvent] = []
 
         self.playing = True
         self.turn = 0
@@ -192,16 +211,31 @@ class Game:
 
         # Buildings that exist before this turn's actions: only these produce
         # at the end of the turn (new ones start producing next turn)
-        producing = [b for plot in company.plots for b in plot.buildings]
+        producing = [(plot, b) for plot in company.plots for b in plot.buildings]
 
-        # The UI returns the actions done during the turn (End turn)
-        actions = self.game_ui.do_task(ShowTurn())
+        # The UI returns the actions done during the turn (End turn). Bots
+        # decide theirs themselves (unless the debug option says otherwise)
+        if company.type == CompanyType.BOT and not self.game_config.debug_control_bots:
+            actions = self._bot_turn(company)
+        else:
+            actions = self.game_ui.do_task(ShowTurn())
         self._apply_actions(company, actions or [])
         self._produce(company, producing)
         self._pay_dividends(company)
 
     # Part of the profit investors get (defined in engine/companies.py)
     DIVIDEND_RATE = DIVIDEND_RATE
+
+    def _bot_turn(self, company: Company) -> list[Action]:
+        """A bot plays its turn (see bot.py) and returns its actions."""
+        draft = TurnDraft(company, self.available_plots, self.market, self.companies)
+        Bot(draft, self.game_config.bot_dificulty, self.rng).play()
+        # Investments are shown to the players
+        for action in draft.actions:
+            if isinstance(action, InvestIn):
+                self.game_ui.do_task(ShowMessage(
+                    "Investment", f"{company.name} invested {action.percent}% in {action.target.name}"))
+        return draft.actions
 
     def _pay_dividends(self, company: Company):
         """End of the turn: pay the investors their part of the profit.
@@ -245,16 +279,16 @@ class Game:
                         building.level += 1
         company.manpower = available
 
-    def _produce(self, company: Company, buildings: list[Building]):
+    def _produce(self, company: Company, buildings: list[tuple[Plot, Building]]):
         """End of the turn: every active building uses its inputs and produces
         its outputs (bigger with each level; the inputs don't change).
         Missing inputs are bought (interior first, it's cheaper, then
         exterior) if there's money; if not, the building doesn't produce.
         With autosell, the outputs go to the interior market."""
-        for building in buildings:
+        for plot, building in buildings:
             # Skip buildings on plots the company sold this turn, still
             # under construction, or turned off
-            if not any(building in plot.buildings for plot in company.plots):
+            if plot not in company.plots or building not in plot.buildings:
                 continue
             if building.under_construction or not building.active:
                 continue
@@ -265,7 +299,9 @@ class Game:
                 company.inventory[good] = company.amount_of(good) - amount
                 if company.inventory[good] <= 0:
                     del company.inventory[good]
-            for good, amount in building.real_output:
+            # With the plot's bonus (features) and the company's (bots)
+            boost = plot.boost_for(building.building_type) + company.production_bonus
+            for good, amount in Building.output_at(building.building_type, building.level, boost):
                 if building.autosell:
                     self.market.list_for_sale(company, good, amount)
                 else:
@@ -282,10 +318,10 @@ class Game:
                     break
                 if listing.good is good and listing.seller is not company:
                     taken = min(missing, listing.amount)
-                    plan.append((good, taken, listing, taken * self.market.interior_price(good)))
+                    plan.append((good, taken, listing, company.buy_price(taken * self.market.interior_price(good))))
                     missing -= taken
             if missing > 0:
-                plan.append((good, missing, None, missing * self.market.exterior_buy_price(good)))
+                plan.append((good, missing, None, company.buy_price(missing * self.market.exterior_buy_price(good))))
         total = sum(cost for *_, cost in plan)
         if total > company.money:
             return False
@@ -302,14 +338,16 @@ class Game:
         The UI already checked them on its copy, so they're valid here."""
         for action in actions:
             if isinstance(action, BuyPlot):
-                company.money -= action.plot.price
-                company.spending += action.plot.price
+                cost = company.buy_price(action.plot.price)
+                company.money -= cost
+                company.spending += cost
                 company.add_plot(action.plot)
                 self.available_plots.remove(action.plot)
 
             elif isinstance(action, SellPlot):
-                company.money += action.plot.price
-                company.income += action.plot.price
+                earned = company.sell_price(action.plot.price)
+                company.money += earned
+                company.income += earned
                 company.remove_plot(company.plots.index(action.plot))
                 self.available_plots.append(action.plot)
 
@@ -323,9 +361,9 @@ class Game:
 
             elif isinstance(action, BuyGood):
                 if action.exterior:
-                    cost = self.market.exterior_buy_price(action.good) * action.amount
+                    cost = company.buy_price(self.market.exterior_buy_price(action.good) * action.amount)
                 else:
-                    cost = self.market.buy_from_listing(action.listing, action.amount)
+                    cost = company.buy_price(self.market.buy_from_listing(action.listing, action.amount))
                 company.money -= cost
                 company.spending += cost
                 company.inventory[action.good] = company.amount_of(action.good) + action.amount
@@ -366,6 +404,11 @@ class Game:
                 action.target.money += action.cost
                 shares = action.target.shareholders
                 shares[company] = shares.get(company, 0) + action.percent
+                self.history.append(HistoryEvent(
+                    self.total_turns + 1,
+                    f"{company.name} invested {action.percent}% in {action.target.name} "
+                    f"({action.cost:,} €)".replace(",", " "),
+                ))
 
             elif isinstance(action, SellShares):
                 action.target.money -= action.price

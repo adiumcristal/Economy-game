@@ -2,3 +2,14 @@ Name, Materials, Tools,Manpower,Inputs,Outputs,Size
 Crops,"[(WOOD, 4), (ROCK, 4)]",,50,,"[(FOOD, 5)]",3
 Mine,"[(WOOD, 2)]","[(DRILL, 0.5)]",100,,"[(ROCK, 5)]",5
 Steel Factory,"[(WOOD, 6), (ROCK, 8)]",,300,"[(IRON, 2)]","[(STEEL, 1)]",7
+Sawmill,"[(WOOD, 4), (ROCK, 2)]",,80,"[(WOOD, 2)]","[(PLANKS, 3)]",4
+Farm,"[(WOOD, 6)]",,60,,"[(WHEAT, 6)]",5
+Bakery,"[(PLANKS, 4), (ROCK, 4)]",,90,"[(WHEAT, 3)]","[(BREAD, 3)]",3
+Ranch,"[(PLANKS, 6)]",,80,"[(FOOD, 2)]","[(MEAT, 2), (LEATHER, 1)]",6
+Fishery,"[(PLANKS, 4)]",,50,,"[(FISH, 4)]",3
+Coal Mine,"[(PLANKS, 4), (ROCK, 2)]","[(DRILL, 0.5)]",150,,"[(COAL, 4)]",5
+Glassworks,"[(ROCK, 6), (STEEL, 1)]",,200,"[(SAND, 3), (COAL, 1)]","[(GLASS, 2)]",5
+Tailor,"[(PLANKS, 4)]",,100,"[(LEATHER, 2)]","[(CLOTHES, 1)]",3
+Carpenter,"[(PLANKS, 6), (STEEL, 1)]",,120,"[(PLANKS, 3)]","[(FURNITURE, 1)]",4
+Jeweler,"[(STEEL, 2), (GLASS, 2)]","[(DRILL, 0.5)]",250,"[(GOLD, 1), (DIAMOND, 1)]","[(JEWELRY, 1)]",3
+Tool Factory,"[(STEEL, 4), (PLANKS, 4)]",,300,"[(STEEL, 2), (COAL, 1)]","[(DRILL, 1)]",6

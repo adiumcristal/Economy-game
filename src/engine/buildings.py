@@ -72,6 +72,17 @@ class GameBuildingTypes(Enum):
     CROPS = auto()
     MINE = auto()
     STEEL_FACTORY = auto()
+    SAWMILL = auto()
+    FARM = auto()
+    BAKERY = auto()
+    RANCH = auto()
+    FISHERY = auto()
+    COAL_MINE = auto()
+    GLASSWORKS = auto()
+    TAILOR = auto()
+    CARPENTER = auto()
+    JEWELER = auto()
+    TOOL_FACTORY = auto()
 
     @property
     def building(self) -> BuildingType:
@@ -255,12 +266,17 @@ class Building():
         return not self.under_construction and not self.upgrading and self.level < MAX_LEVEL
 
     @staticmethod
-    def output_at(building_type: BuildingType, level: int) -> GoodsList:
-        """Outputs of a building type at a level (whole numbers)."""
-        return [(good, round_half_up(amount * output_multiplier(level)))
+    def output_at(building_type: BuildingType, level: int, boost: float = 0.0) -> GoodsList:
+        """Outputs of a building type at a level (whole numbers). `boost` is
+        the plot's bonus for it (plot features), added to the level's bonus."""
+        return [(good, round_half_up(amount * (output_multiplier(level) + boost)))
                 for good, amount in building_type.outputs]
 
     @property
     def real_output(self) -> GoodsList:
-        """What this building produces at its level (see output_multiplier)."""
+        """What this building produces at its level, without plot bonuses."""
         return Building.output_at(self.building_type, self.level)
+
+    def output_on(self, plot) -> GoodsList:
+        """What it produces on that plot: level bonus + the plot's features."""
+        return Building.output_at(self.building_type, self.level, plot.boost_for(self.building_type))
