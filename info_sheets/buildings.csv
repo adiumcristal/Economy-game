@@ -1,15 +1,19 @@
-Name, Materials, Tools,Manpower,Inputs,Outputs,Size
-Crops,"[(WOOD, 4), (ROCK, 4)]",,50,,"[(FOOD, 5)]",3
-Mine,"[(WOOD, 2)]","[(DRILL, 0.5)]",100,,"[(ROCK, 5)]",5
-Steel Factory,"[(WOOD, 6), (ROCK, 8)]",,300,"[(IRON, 2)]","[(STEEL, 1)]",7
-Sawmill,"[(WOOD, 4), (ROCK, 2)]",,80,"[(WOOD, 2)]","[(PLANKS, 3)]",4
-Farm,"[(WOOD, 6)]",,60,,"[(WHEAT, 6)]",5
-Bakery,"[(PLANKS, 4), (ROCK, 4)]",,90,"[(WHEAT, 3)]","[(BREAD, 3)]",3
-Ranch,"[(PLANKS, 6)]",,80,"[(FOOD, 2)]","[(MEAT, 2), (LEATHER, 1)]",6
-Fishery,"[(PLANKS, 4)]",,50,,"[(FISH, 4)]",3
-Coal Mine,"[(PLANKS, 4), (ROCK, 2)]","[(DRILL, 0.5)]",150,,"[(COAL, 4)]",5
-Glassworks,"[(ROCK, 6), (STEEL, 1)]",,200,"[(SAND, 3), (COAL, 1)]","[(GLASS, 2)]",5
-Tailor,"[(PLANKS, 4)]",,100,"[(LEATHER, 2)]","[(CLOTHES, 1)]",3
-Carpenter,"[(PLANKS, 6), (STEEL, 1)]",,120,"[(PLANKS, 3)]","[(FURNITURE, 1)]",4
-Jeweler,"[(STEEL, 2), (GLASS, 2)]","[(DRILL, 0.5)]",250,"[(GOLD, 1), (DIAMOND, 1)]","[(JEWELRY, 1)]",3
-Tool Factory,"[(STEEL, 4), (PLANKS, 4)]",,300,"[(STEEL, 2), (COAL, 1)]","[(DRILL, 1)]",6
+Name,Materials,Tools,Manpower,Inputs,Outputs,Size
+Crops,"[(WOOD, 19), (ROCK, 19)]",,240,,"[(FOOD, 8)]",3
+Mine,"[(WOOD, 8)]","[(DRILL, 0.5)]",410,,"[(ROCK, 6)]",5
+Steel Factory,"[(WOOD, 22), (ROCK, 29)]",,1100,"[(IRON, 4)]","[(STEEL, 4)]",7
+Sawmill,"[(WOOD, 19), (ROCK, 10)]",,390,"[(WOOD, 2)]","[(PLANKS, 4)]",4
+Farm,"[(WOOD, 30)]",,300,,"[(WHEAT, 14)]",5
+Bakery,"[(PLANKS, 15), (ROCK, 15)]",,330,"[(WHEAT, 6)]","[(BREAD, 8)]",3
+Ranch,"[(PLANKS, 29)]",,390,"[(FOOD, 4)]","[(MEAT, 4), (LEATHER, 2)]",6
+Fishery,"[(PLANKS, 18)]",,230,,"[(FISH, 8)]",3
+Coal Mine,"[(PLANKS, 16), (ROCK, 8)]","[(DRILL, 0.5)]",590,,"[(COAL, 8)]",5
+Glassworks,"[(ROCK, 23), (STEEL, 4)]",,780,"[(SAND, 6), (COAL, 2)]","[(GLASS, 6)]",5
+Tailor,"[(PLANKS, 15)]",,380,"[(LEATHER, 4)]","[(CLOTHES, 2)]",3
+Carpenter,"[(PLANKS, 21), (STEEL, 4)]",,420,"[(PLANKS, 6)]","[(FURNITURE, 2)]",4
+Jeweler,"[(STEEL, 7), (GLASS, 7)]","[(DRILL, 0.5)]",830,"[(GOLD, 2), (DIAMOND, 2)]","[(JEWELRY, 2)]",3
+Tool Factory,"[(STEEL, 14), (PLANKS, 14)]",,1040,"[(STEEL, 4), (COAL, 2)]","[(DRILL, 2)]",6
+Vertical Farm,"[(STEEL, 8), (GLASS, 16)]",,780,,"[(FOOD, 14)]",2
+Electronics Factory,"[(STEEL, 15), (GLASS, 15), (COPPER, 20)]",,1240,"[(COPPER, 4), (GOLD, 1), (GLASS, 2)]","[(ELECTRONICS, 2)]",2
+Pharma Lab,"[(GLASS, 17), (STEEL, 8)]",,840,"[(SAND, 4), (COAL, 2), (WHEAT, 6)]","[(MEDICINE, 4)]",2
+Watchmaker,"[(STEEL, 7), (GLASS, 7), (GOLD, 3)]",,670,"[(GOLD, 1), (STEEL, 1), (GLASS, 1)]","[(WATCHES, 2)]",1

@@ -7,10 +7,11 @@ handed to Game when the turn ends.
 
 from engine.actions import (Action, BuyPlot, SellPlot, BuildBuilding, BuyGood, SellGood, InvestIn,
                             SellShares, BuyBackShares, UpgradeBuilding, SetBuildingOptions,
-                            MineResource)
+                            MineResource, ExpandPlot, Sabotage)
+from engine.sabotage import SABOTAGE_CHANCE, sabotage_cost, sabotage_loot
 from engine.buildings import REQUIRED, ToolsList
 import math
-from engine.buildings import Building
+from engine.buildings import Building, upgrade_type
 from engine.companies import DIVIDEND_RATE
 from engine.buildings import round_half_up
 from engine.buildings import BuildingType, GoodsList
@@ -108,6 +109,62 @@ class TurnDraft:
         upgrades = sum(math.ceil(a.building.building_type.size / 2) for a in self.actions
                        if isinstance(a, UpgradeBuilding) and any(a.building is b for b in plot.buildings))
         return built + pending + upgrades
+
+    # ---------- Plot expansions ----------
+
+    def pending_expansions(self, plot: Plot) -> int:
+        return sum(1 for a in self.actions if isinstance(a, ExpandPlot) and a.plot is plot)
+
+    def plot_size(self, plot: Plot) -> int:
+        """Size of a plot counting this turn's expansions."""
+        return plot.size + self.pending_expansions(plot)
+
+    def expansion_cost(self, plot: Plot) -> int:
+        """What the next expansion of this plot costs (after this turn's ones)."""
+        return plot.expansion_cost(self.pending_expansions(plot))
+
+    def expand(self, plot: Plot) -> str | None:
+        """+1 space to one of your plots. None if it worked, else the reason."""
+        if not any(p is plot for p in self.company.plots):
+            return "It's not your plot."
+        cost = self.expansion_cost(plot)
+        if cost > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(ExpandPlot(plot, cost))
+        self._rebuild()
+        return None
+
+    def cancel_expansion(self, plot: Plot) -> bool:
+        """Undo the last expansion of this plot done this turn (refused if
+        that space is already used)."""
+        last = [a for a in self.actions if isinstance(a, ExpandPlot) and a.plot is plot]
+        if not last:
+            return False
+        return self._try([a for a in self.actions if a is not last[-1]])
+
+    # ---------- Sabotage ----------
+
+    def sabotage_cost(self, building: Building) -> int:
+        return sabotage_cost(self.goods_market, building)
+
+    def pending_sabotage(self, building: Building) -> Sabotage | None:
+        for a in self.actions:
+            if isinstance(a, Sabotage) and a.building is building:
+                return a
+        return None
+
+    def sabotage(self, target: Company, plot: Plot, building: Building) -> str | None:
+        """Order a sabotage (resolved at the end of the turn)."""
+        if target is self.original:
+            return "You can't sabotage yourself."
+        if self.pending_sabotage(building):
+            return "You're already sabotaging it this turn."
+        cost = self.sabotage_cost(building)
+        if cost > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(Sabotage(target, plot, building, cost))
+        self._rebuild()
+        return None
 
     def plot_of(self, building: Building) -> Plot | None:
         for plot in self.company.plots:
@@ -238,7 +295,7 @@ class TurnDraft:
         """Why this building can't be built here, or None if it can."""
         if not self.can_build_type(plot, building_type):
             return f"There's already a {building_type.name} on this plot."
-        if self.used_space(plot) + building_type.size > plot.size:
+        if self.used_space(plot) + building_type.size > self.plot_size(plot):
             return "There isn't enough space on this plot."
         missing = self.missing_materials(building_type)
         if missing:
@@ -291,9 +348,14 @@ class TurnDraft:
             else (self.build_problem(plot, building_type) or "It can't be built."),
         )
 
+    def upgrade_type(self, building: Building) -> BuildingType:
+        """What the next upgrade of a building costs (materials, manpower),
+        as a BuildingType (see engine.buildings.upgrade_type)."""
+        return upgrade_type(building.building_type, building.level + 1)
+
     def buy_materials_and_upgrade(self, building: Building, use_tool: bool = True) -> str | None:
         """Same as buy_materials_and_build, but upgrading a building."""
-        return self._buy_materials_then(building.building_type, lambda: self.upgrade(building, use_tool))
+        return self._buy_materials_then(self.upgrade_type(building), lambda: self.upgrade(building, use_tool))
 
     def _buy_materials_then(self, building_type: BuildingType, then) -> str | None:
         cost = self.missing_materials_cost(building_type)
@@ -327,13 +389,13 @@ class TurnDraft:
             return "It's already being upgraded."
         if not building.can_upgrade:
             return "It's already at the maximum level."
-        missing = self.missing_materials(building.building_type)
+        missing = self.missing_materials(self.upgrade_type(building))
         if missing:
             listed = ", ".join(f"{good.good.name} ×{amount}" for good, amount in missing)
             return f"Not enough materials. Missing: {listed}"
         plot = self.plot_of(building)
         extra = math.ceil(building.building_type.size / 2)
-        if plot and self.used_space(plot) + extra > plot.size:
+        if plot and self.used_space(plot) + extra > self.plot_size(plot):
             return f"There isn't enough space on this plot: the upgrade needs {extra} more."
         if self.missing_required_tools(building.building_type.tools):
             tools = ", ".join(t.good.name for t in self.missing_required_tools(building.building_type.tools))
@@ -346,9 +408,11 @@ class TurnDraft:
         problem = self.upgrade_problem(building)
         if problem:
             return problem
-        cost = self.manpower_cost(building.building_type, use_tool)
+        utype = self.upgrade_type(building)
+        cost = self.manpower_cost(utype, use_tool)
         action = UpgradeBuilding(building, manpower=min(cost, self.manpower_left), cost=cost)
-        action.tools_used = self._tools_for(building.building_type, use_tool)
+        action.materials = list(utype.materials)
+        action.tools_used = self._tools_for(utype, use_tool)
         self.actions.append(action)
         self._rebuild()
         return None
@@ -401,7 +465,8 @@ class TurnDraft:
                 continue
             profit = max(0, company.income - company.spending)
             total += round_half_up(profit * percent / 100 * DIVIDEND_RATE)
-        return total
+        # Production rates can have decimals: whole euros
+        return round_half_up(total)
 
     def build(self, plot: Plot, building_type: BuildingType, use_tool: bool = True) -> bool:
         """Order a building on a plot. Returns False if it can't be built
@@ -626,6 +691,8 @@ class TurnDraft:
             - sum(a.cost for a in self.actions if isinstance(a, InvestIn))
             + sum(a.price for a in self.actions if isinstance(a, SellShares))
             - sum(a.price for a in self.actions if isinstance(a, BuyBackShares))
+            # Expansions and sabotages are paid now
+            - sum(a.cost for a in self.actions if isinstance(a, (ExpandPlot, Sabotage)))
         )
         self.company.plots[:] = (
             [p for p in self.original.plots if not _contains(sold, p)] + bought
@@ -640,7 +707,7 @@ class TurnDraft:
                 for good, amount in action.building_type.materials:
                     inventory[good] = inventory.get(good, 0) - amount
             elif isinstance(action, UpgradeBuilding):
-                for good, amount in action.building.building_type.materials:
+                for good, amount in action.materials:
                     inventory[good] = inventory.get(good, 0) - amount
             elif isinstance(action, BuyGood):
                 inventory[action.good] = inventory.get(action.good, 0) + action.amount
@@ -651,6 +718,10 @@ class TurnDraft:
                 inventory[good] = inventory.get(good, 0) + action.amount
 
         self._valid = self.company.money >= 0 and all(n >= 0 for n in inventory.values())
+        # Cancelling an expansion can't leave buildings without space
+        for plot in self.company.plots:
+            if self.used_space(plot) > self.plot_size(plot):
+                self._valid = False
         # Pending buildings must still be possible: e.g. cancelling the
         # purchase of a required tool, or of the tool that lowered the
         # manpower, would break a building already ordered

@@ -1,7 +1,7 @@
-Name,Chance,Value,Boosts
-River,0.25,100000,"[(CROPS, 0.5), (FARM, 0.5), (FISHERY, 0.25)]"
-Fertile soil,0.2,80000,"[(CROPS, 0.25), (FARM, 0.5), (RANCH, 0.25)]"
-Forest,0.2,60000,"[(SAWMILL, 0.5), (CARPENTER, 0.25)]"
-Mountains,0.2,80000,"[(MINE, 0.5), (COAL_MINE, 0.5)]"
-Coast,0.15,120000,"[(FISHERY, 1.0), (GLASSWORKS, 0.25)]"
-Flat land,0.2,50000,"[(STEEL_FACTORY, 0.25), (TOOL_FACTORY, 0.25), (GLASSWORKS, 0.25)]"
+Name,Chance,Boosts
+River,0.25,"[(CROPS, 0.5), (FARM, 0.5), (FISHERY, 0.25)]"
+Fertile soil,0.2,"[(CROPS, 0.25), (FARM, 0.5), (RANCH, 0.25)]"
+Forest,0.2,"[(SAWMILL, 0.5), (CARPENTER, 0.25)]"
+Mountains,0.2,"[(MINE, 0.5), (COAL_MINE, 0.5)]"
+Coast,0.15,"[(FISHERY, 1.0), (GLASSWORKS, 0.25)]"
+Flat land,0.2,"[(STEEL_FACTORY, 0.25), (TOOL_FACTORY, 0.25), (GLASSWORKS, 0.25)]"

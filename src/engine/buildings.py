@@ -83,6 +83,11 @@ class GameBuildingTypes(Enum):
     CARPENTER = auto()
     JEWELER = auto()
     TOOL_FACTORY = auto()
+    # Compact: little space, very expensive (for when there's no space left)
+    VERTICAL_FARM = auto()
+    ELECTRONICS_FACTORY = auto()
+    PHARMA_LAB = auto()
+    WATCHMAKER = auto()
 
     @property
     def building(self) -> BuildingType:
@@ -220,13 +225,40 @@ BUILDINGS = load_buildings()
 
 
 MAX_LEVEL = 4               # level 1 + 3 upgrades
-# Each upgrade takes half the building's size (rounded up) of extra space
-OUTPUT_BONUS_PER_LEVEL = 0.5  # each upgrade adds +50% output (same inputs)
+# Each upgrade takes half the building's size (rounded up) of extra space.
+
+# Size of the building at each level: it multiplies its outputs AND its
+# inputs (an upgrade makes the whole building bigger). Each upgrade adds
+# less than the previous one: +0.5, +0.4, +0.3
+LEVEL_MULTIPLIERS = {1: 1.0, 2: 1.5, 3: 1.9, 4: 2.2}
+
+# What upgrading TO a level costs, as a part of what building it costs
+# (materials and manpower). Each upgrade costs more than the previous one.
+# Together with the smaller gains, each upgrade pays off worse than the
+# previous one: it's only worth it on a good plot (features multiply it)
+UPGRADE_COST_FACTORS = {2: 0.6, 3: 0.8, 4: 1.0}
 
 
 def output_multiplier(level: int) -> float:
-    """Level 1: ×1, level 2: ×1.5, level 3: ×2, level 4: ×2.5."""
-    return 1 + OUTPUT_BONUS_PER_LEVEL * (level - 1)
+    """Level 1: ×1, level 2: ×1.5, level 3: ×1.9, level 4: ×2.2."""
+    return LEVEL_MULTIPLIERS[level]
+
+
+def upgrade_type(building_type: "BuildingType", to_level: int) -> "BuildingType":
+    """A BuildingType that describes the upgrade to `to_level`: same
+    building, with its materials and manpower scaled by
+    UPGRADE_COST_FACTORS (rounded up). The same functions that check and
+    pay for a building (materials, tools, manpower) work with it."""
+    factor = UPGRADE_COST_FACTORS[to_level]
+    return BuildingType(
+        name=building_type.name,
+        materials=[(g, math.ceil(n * factor)) for g, n in building_type.materials],
+        tools=building_type.tools,
+        manpower=math.ceil(building_type.manpower * factor),
+        inputs=building_type.inputs,
+        outputs=building_type.outputs,
+        size=building_type.size,
+    )
 
 
 class Building():
@@ -245,6 +277,18 @@ class Building():
         self.active: bool = True
         # Autosell: what it produces goes straight to the interior market
         self.autosell: bool = False
+        # Decimals of production not produced/used yet: {good: 0.5}
+        self.output_carry: dict = {}
+        self.input_carry: dict = {}
+
+    @staticmethod
+    def take_whole(rate: float, carry: dict, good) -> int:
+        """Whole units for this turn from a per-turn rate with decimals,
+        keeping the rest in `carry` for the next turn."""
+        total = rate + carry.get(good, 0.0)
+        whole = math.floor(total + 1e-9)
+        carry[good] = total - whole
+        return whole
 
     @property
     def under_construction(self) -> bool:
@@ -261,16 +305,43 @@ class Building():
         """Space it takes now (an upgrade in progress already reserves it)."""
         return Building.space_at(self.building_type, self.level + (1 if self.upgrading else 0))
 
+    def materials_spent(self) -> GoodsList:
+        """All the materials that went into it: building it and every
+        upgrade it has (what a successful sabotage steals)."""
+        spent: dict = {}
+        for good, n in self.building_type.materials:
+            spent[good] = spent.get(good, 0) + n
+        for level in range(2, self.level + 1):
+            for good, n in upgrade_type(self.building_type, level).materials:
+                spent[good] = spent.get(good, 0) + n
+        return list(spent.items())
+
     @property
     def can_upgrade(self) -> bool:
         return not self.under_construction and not self.upgrading and self.level < MAX_LEVEL
 
+    # Production can have decimals (1.5 clothes per turn): the whole units
+    # are produced each turn and the rest is kept for the next one (see
+    # Building.carry and Game._produce). So every level and bonus gives
+    # exactly what it says, instead of rounding (1 × 1.5 rounding to 2).
+
     @staticmethod
-    def output_at(building_type: BuildingType, level: int, boost: float = 0.0) -> GoodsList:
-        """Outputs of a building type at a level (whole numbers). `boost` is
-        the plot's bonus for it (plot features), added to the level's bonus."""
-        return [(good, round_half_up(amount * (output_multiplier(level) + boost)))
+    def output_at(building_type: BuildingType, level: int, boost: float = 0.0) -> list[tuple[GameGoodType, float]]:
+        """Outputs per turn of a building type at a level (on average, may
+        have decimals). `boost` is the plot's bonus (features): it
+        multiplies the level's size, so upgrades are worth more on a good plot."""
+        return [(good, round(amount * output_multiplier(level) * (1 + boost), 2))
                 for good, amount in building_type.outputs]
+
+    @staticmethod
+    def inputs_at(building_type: BuildingType, level: int) -> list[tuple[GameGoodType, float]]:
+        """Inputs per turn at a level (on average): a bigger building also uses more."""
+        return [(good, round(amount * output_multiplier(level), 2))
+                for good, amount in building_type.inputs]
+
+    @property
+    def real_inputs(self) -> GoodsList:
+        return Building.inputs_at(self.building_type, self.level)
 
     @property
     def real_output(self) -> GoodsList:

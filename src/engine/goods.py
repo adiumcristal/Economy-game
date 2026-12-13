@@ -50,6 +50,9 @@ class GameGoodType(Enum):
     BREAD = auto()
     FURNITURE = auto()
     JEWELRY = auto()
+    ELECTRONICS = auto()
+    MEDICINE = auto()
+    WATCHES = auto()
 
     @property
     def good(self) -> Good:

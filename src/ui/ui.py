@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from engine.actions import CompanyNames
-from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage
+from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage, ShowVictory
 
 from engine.companies import CompanyType, Company
 
@@ -27,6 +27,8 @@ class GameUI:
             return self._show_turn()
         if isinstance(task, ShowMessage):
             print(f"{task.title}: {task.text}")
+        if isinstance(task, ShowVictory):
+            print(f"{task.winner.name} won by {task.victory}!")
 
     def _ask_company_names(self, company_names_task: AskCompanyNames):
 
@@ -52,7 +54,7 @@ class GameUI:
 
     def _main_turn_menu(self):
         while self.turn_running:
-            print(f"Turn number: {self.game.total_turns}")
+            print(f"Round: {self.game.round}")
             print(f"Turn: {self.game.companies[self.game.turn].name}")
             print(f"Money: {self.game.companies[self.game.turn].money}")
             print("Choose an option. 1-Plots, 2-Market, 3-Invest, 4-Pass turn")

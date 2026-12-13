@@ -87,6 +87,8 @@ class UpgradeBuilding(Action):
 
     def __init__(self, building, manpower:int = 0, cost:int = 0):
         self.building = building
+        # Materials it spends (a part of the building's, see UPGRADE_COST_FACTORS)
+        self.materials = list(building.building_type.materials)
         self.cost = cost          # total manpower
         self.manpower = manpower  # manpower spent this turn
         self.tools_used: dict = {}  # {tool: 1} tools used this turn for it
@@ -113,4 +115,22 @@ class MineResource(Action):
         self.amount = amount
         self.manpower = manpower
         self.tools_used = tools_used  # {tool: how many used this turn}
+
+class ExpandPlot(Action):
+    """Pay to add +1 space to one of your plots."""
+
+    def __init__(self, plot:Plot, cost:int):
+        self.plot = plot
+        self.cost = cost
+
+class Sabotage(Action):
+    """Try to sabotage a building of another company. Paid now; at the end of
+    the turn it may succeed (the building is destroyed and the saboteur gets
+    all its materials, upgrades included) or fail (the money is lost)."""
+
+    def __init__(self, target, plot:Plot, building, cost:int):
+        self.target = target      # the company that owns the building
+        self.plot = plot
+        self.building = building
+        self.cost = cost
 

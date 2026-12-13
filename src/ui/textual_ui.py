@@ -8,7 +8,7 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.reactive import reactive
 from textual import events
-from textual.widgets import Header, Footer, Static, Button, Select, Input, TabbedContent, TabPane, Checkbox
+from textual.widgets import Header, Footer, Static, Button, Select, Input, TabbedContent, TabPane, Checkbox, ProgressBar
 from textual.containers import Vertical, Horizontal, VerticalScroll, HorizontalScroll, Center, Grid
 
 from typing import cast
@@ -16,7 +16,7 @@ from typing import cast
 from enum import Enum, auto
 from game import Game, GameConfig
 
-from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage
+from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage, ShowVictory
 
 from ui.ascii_art import GAME_TITLE, PLAY_TITLE
 from ui.theme import MARKET_DARK
@@ -93,6 +93,13 @@ class CreateGameMenu(Screen):
 
                     yield Static("Total plots", classes="field_label")
                     yield Input(value="30", type="integer", id="total_plots")
+
+                    yield Static("Rounds", classes="field_label")
+                    yield Input(value="500", type="integer", id="max_rounds")
+
+                    yield Static("Wealth to win", classes="field_label")
+                    yield Input(value="2500000000", type="integer", id="wealth_target",
+                                tooltip="Heritage that wins the game. 0 = no victory by wealth")
 
                 # Options to test the game. Off by default
                 yield Static("Debugging", classes="detail_title")
@@ -233,7 +240,18 @@ class TurnScreen(Screen):
         yield Header()
         with VerticalScroll(id="turn_menu", classes="form_screen"):
             with Vertical(id="turn_card", classes="form_card") as card:
-                card.border_title = f"Turn {self.game.total_turns + 1}"
+                card.border_title = f"Round {self.game.round}"
+
+                # How much of the game is left
+                max_rounds = self.game.game_config.max_rounds
+                with Horizontal(id="rounds_bar"):
+                    yield Static(f"Round [b]{self.game.round}[/] / {max_rounds}", id="rounds_text")
+                    bar = ProgressBar(total=max_rounds, show_eta=False, show_percentage=False, id="rounds_progress")
+                    bar.progress = self.game.round - 1
+                    yield bar
+                    left = self.game.rounds_left
+                    yield Static(f"[b $accent]{left}[/] rounds left" if left else "[b $warning]Last round![/]",
+                                 id="rounds_left")
 
                 yield Static(company.name, id="turn_company")
                 kind = "Player" if company.type == CompanyType.PLAYER else "Bot"
@@ -244,9 +262,18 @@ class TurnScreen(Screen):
                 with Grid(id="turn_stats"):
                     yield from self._stat("Money:", format_money(company.money))
                     yield from self._stat("Expected income:", f"[$warning]+{format_money(draft.expected_income())}[/]")
-                    yield from self._stat("Company value:", format_money(draft.company_value(draft.original)))
                     yield from self._stat("Plots:", str(len(company.plots)))
                     yield from self._stat("Manpower left:", f"{draft.manpower_left} / {company.manpower_per_turn}")
+                    # Total heritage at the start of the turn (victory by heritage)
+                    heritage = self.game.heritage(draft.original)["total"]
+                    target = self.game.game_config.wealth_target
+                    if target:
+                        # Progress towards the victory by wealth
+                        percent = min(100, heritage * 100 // target)
+                        yield from self._stat("Heritage (wealth victory):",
+                                              f"{format_money(heritage)}  [$text-muted]{percent}% of {format_money(target)}[/]")
+                    else:
+                        yield from self._stat("Heritage:", format_money(heritage))
 
                 # Grid of actions (2 columns); End turn takes a whole row
                 with Grid(id="turn_actions"):
@@ -280,8 +307,12 @@ class TurnScreen(Screen):
                 self.app.push_screen(HistoryScreen(self.game))
             case "end_turn":
                 event.stop()
-                # Hand this turn's actions to the game thread, which continues
-                # with the next turn. (Game doesn't apply them yet.)
+                # Remove the notifications of this turn, so they don't pile
+                # up. The ones of the next turns (e.g. bots' investments)
+                # appear after this, on a clean screen
+                self.app.clear_notifications()
+                # Hand this turn's actions to the game thread, which applies
+                # them and continues with the next turn
                 self.dismiss(self.game_app.turn_draft.actions)
 
 class PlotButton(Button):
@@ -352,7 +383,7 @@ class PlotsScreen(Screen):
 
             draft = self.game_app.turn_draft
             if kind == "owned":
-                yield Static(f"Space {draft.used_space(plot)} / {plot.size} used", classes="plot_meta")
+                yield Static(f"Space {draft.used_space(plot)} / {draft.plot_size(plot)} used", classes="plot_meta")
             else:
                 yield Static(f"Size {plot.size}", classes="plot_meta")
             if plot.features:
@@ -377,6 +408,17 @@ class PlotsScreen(Screen):
                     yield PlotButton("Sell", plot, "sell", classes="plot_action sell_plot", variant="error", compact=True)
                 else:
                     yield PlotButton("Buy", plot, "buy", classes="plot_action buy_plot", variant="success", compact=True)
+
+            # Your plots: expand them (+1 space, more expensive each time)
+            if kind == "owned":
+                with Horizontal(classes="plot_footer expand_row"):
+                    added = draft.pending_expansions(plot)
+                    note = f"  [$success](+{added} this turn)[/]" if added else ""
+                    yield Static(f"Expand: +1 space for [b $accent]{format_money(draft.expansion_cost(plot))}[/]{note}",
+                                 classes="plot_resources")
+                    if added:
+                        yield PlotButton("Undo", plot, "unexpand", classes="plot_action cancel_plot", compact=True)
+                    yield PlotButton("Expand", plot, "expand", classes="plot_action build_plot", compact=True)
 
             # Your plots: mine their resources (slider + manpower it costs)
             if kind == "owned":
@@ -462,6 +504,15 @@ class PlotsScreen(Screen):
             case "build":
                 self.app.push_screen(BuildingsScreen(self.game, plot))
                 return
+            case "expand":
+                error = draft.expand(plot)
+                if error:
+                    self.notify(error, severity="error")
+                    return
+            case "unexpand":
+                if not draft.cancel_expansion(plot):
+                    self.notify("You can't undo it: that space is already used.", severity="error")
+                    return
 
         await self.reload()
 
@@ -469,7 +520,8 @@ def format_goods(goods: GoodsList) -> str:
     """[(WOOD, 4), (ROCK, 2)] -> "Wood ×4 · Rock ×2" ("—" if empty)."""
     if not goods:
         return "—"
-    return "  ·  ".join(f"{good.good.name} ×{amount}" for good, amount in goods)
+    # :g shows 4 as "4" and 4.75 as "4.75" (per-turn rates can have decimals)
+    return "  ·  ".join(f"{good.good.name} ×{amount:g}" for good, amount in goods)
 
 
 def format_tools(tools: ToolsList) -> str:
@@ -715,7 +767,7 @@ class BuildingsScreen(Screen):
         column.border_title = f"Available to build ({len(available)})"
         if not available:
             yield Static("Every type of building is already on this plot.", classes="plots_empty")
-        free = plot.size - draft.used_space(plot)
+        free = draft.plot_size(plot) - draft.used_space(plot)
         for building_type in available:
             yield from self._show_catalog(building_type, fits=building_type.size <= free)
 
@@ -723,7 +775,7 @@ class BuildingsScreen(Screen):
         draft = self.game_app.turn_draft
         plot = self.plot
         yield Static(
-            f"[b $accent]{plot.name}[/]  ·  Space used:  [b $accent]{draft.used_space(plot)} / {plot.size}[/]"
+            f"[b $accent]{plot.name}[/]  ·  Space used:  [b $accent]{draft.used_space(plot)} / {draft.plot_size(plot)}[/]"
             f"  ·  Manpower left:  [b $accent]{draft.manpower_left}[/]",
             id="bar_status",
         )
@@ -760,13 +812,22 @@ class BuildingsScreen(Screen):
             elif not active:
                 meta += "  ·  [b $text-muted]Inactive[/]"
             yield Static(meta, classes="plot_meta")
-            yield Static(f"Inputs:   {format_goods(building.building_type.inputs)}", classes="building_line")
+            yield Static(f"Inputs:   {format_goods(Building.inputs_at(building.building_type, level))}", classes="building_line")
             boost = self.game_app.turn_draft.boost(self.plot, building.building_type)
             yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level, boost))}"
                          f"{format_boost(self.plot, building.building_type)}"
                          f"{'  (autosell)' if autosell else ''}", classes="building_line")
             if building.under_construction:
                 return
+            # What the next upgrade gives and costs, to decide if it's worth it
+            if building.can_upgrade and not upgrade:
+                utype = draft.upgrade_type(building)
+                nxt = Building.output_at(building.building_type, level + 1, boost)
+                cost = format_goods(utype.materials)
+                yield Static(
+                    f"Next level: {format_goods(nxt)} (uses {format_goods(Building.inputs_at(building.building_type, level + 1))})"
+                    f"  ·  costs {cost} + {utype.manpower} manpower",
+                    classes="building_line next_level")
             with Horizontal(classes="building_options"):
                 yield BuildingOptionButton(building, "active", "Active" if active else "Inactive", on=active)
                 yield BuildingOptionButton(building, "autosell", f"Autosell {'on' if autosell else 'off'}", on=autosell)
@@ -858,9 +919,11 @@ class BuildingsScreen(Screen):
 
     def _finish_upgrade(self, building: Building, use_tool: bool):
         draft = self.game_app.turn_draft
-        missing = draft.missing_materials(building.building_type)
+        # The upgrade's own materials (a part of the building's)
+        utype = draft.upgrade_type(building)
+        missing = draft.missing_materials(utype)
         if missing:
-            self._ask_to_buy_materials(building.building_type, missing, upgrade=building, use_tool=use_tool)
+            self._ask_to_buy_materials(utype, missing, upgrade=building, use_tool=use_tool)
             return
         error = draft.upgrade(building, use_tool)
         if error:
@@ -916,7 +979,7 @@ class BuildingsScreen(Screen):
             if problem and not problem.startswith("Not enough materials"):
                 self.notify(problem, title=f"Can't upgrade {building.building_type.name}", severity="error")
                 return
-            self._ask_tool_then(building.building_type,
+            self._ask_tool_then(draft.upgrade_type(building),
                                 lambda use_tool: self._finish_upgrade(building, use_tool), verb="Upgrade")
             return
         await self.reload()
@@ -1247,6 +1310,51 @@ class ViewCompanyButton(Button):
         self.company = company
 
 
+class SabotageButton(Button):
+    """Sabotage (or cancel the sabotage of) another company's building."""
+
+    def __init__(self, target: Company, plot: Plot, building: Building, cancel: bool = False):
+        label = "Cancel" if cancel else "Sabotage"
+        style = "cancel_plot" if cancel else "sell_plot"
+        super().__init__(label, classes=f"plot_action {style}", compact=True)
+        self.target = target
+        self.plot = plot
+        self.building = building
+        self.cancel = cancel
+
+
+class SabotageDialog(ModalScreen[bool]):
+    """Confirms a sabotage: cost, chance and what you'd steal."""
+
+    def __init__(self, target_name: str, building: Building, cost: int, money: int):
+        super().__init__()
+        self.target_name = target_name
+        self.building = building
+        self.cost = cost
+        self.money = money
+
+    def compose(self):
+        from engine.sabotage import SABOTAGE_CHANCE, sabotage_loot
+        affordable = self.cost <= self.money
+        with Vertical(id="sabotage_dialog", classes="dialog_box") as box:
+            box.border_title = f"Sabotage {self.building.building_type.name}"
+            yield Static(f"Of {self.target_name}, level {self.building.level}.", classes="form_hint")
+            yield Static(f"Cost:      [b $accent]{format_money(self.cost)}[/] (paid now, even if it fails)")
+            yield Static(f"Chance:    [b]{round(SABOTAGE_CHANCE * 100)}%[/] (decided at the end of your turn)")
+            yield Static(f"If it works, the building is destroyed and you get its materials:")
+            yield Static(f"   {format_goods(sabotage_loot(self.building))}", classes="dialog_plan")
+            if not affordable:
+                yield Static(f"[$error]You don't have enough money ({format_money(self.money)}).[/]",
+                             classes="dialog_note")
+            with Horizontal(classes="form_buttons"):
+                yield Button("Cancel", id="sabotage_no")
+                yield Button("Sabotage", id="sabotage_yes", variant="error", disabled=not affordable)
+
+    def on_button_pressed(self, event: Button.Pressed):
+        event.stop()
+        self.dismiss(event.button.id == "sabotage_yes")
+
+
 class CompaniesScreen(Screen):
     """Left: your company (who owns part of it) and the list of the other
     companies. Right: the selected company: its shares (invest / sell) and
@@ -1381,13 +1489,21 @@ class CompaniesScreen(Screen):
                 else:
                     resources = "No resources"
                 yield Static(f"Resources:  {resources}", classes="building_line")
-                buildings = []
+                if not plot.buildings:
+                    yield Static("Buildings:  —", classes="building_line")
                 for b in plot.buildings:
                     text = f"{b.building_type.name} (level {b.level})"
                     if b.under_construction:
                         text += " [$warning]under construction[/]"
-                    buildings.append(text)
-                yield Static(f"Buildings:  {'  ·  '.join(buildings) or '—'}", classes="building_line")
+                    with Horizontal(classes="plot_footer"):
+                        ordered = draft.pending_sabotage(b)
+                        if ordered:
+                            yield Static(f"{text}  [b $warning]Sabotage ordered[/] (result at the end of your turn)",
+                                         classes="plot_resources")
+                            yield SabotageButton(company, plot, b, cancel=True)
+                        else:
+                            yield Static(text, classes="plot_resources")
+                            yield SabotageButton(company, plot, b)
 
     # ---------- Actions ----------
 
@@ -1395,7 +1511,30 @@ class CompaniesScreen(Screen):
         """Show the current data (the columns keep their scroll)."""
         await reload_sections(self)
 
+    def _ask_sabotage(self, button: "SabotageButton"):
+        draft = self.game_app.turn_draft
+        building = button.building
+        dialog = SabotageDialog(button.target.name, building, draft.sabotage_cost(building),
+                                draft.company.money)
+
+        def answered(go: bool | None):
+            if go:
+                error = draft.sabotage(button.target, button.plot, building)
+                if error:
+                    self.notify(error, severity="error")
+                self.call_later(self.reload)
+
+        self.app.push_screen(dialog, answered)
+
     async def on_button_pressed(self, event: Button.Pressed):
+        if isinstance(event.button, SabotageButton):
+            event.stop()
+            if event.button.cancel:
+                self.game_app.turn_draft.cancel_action(self.game_app.turn_draft.pending_sabotage(event.button.building))
+                await self.reload()
+            else:
+                self._ask_sabotage(event.button)
+            return
         if isinstance(event.button, ViewCompanyButton):
             event.stop()
             self.selected = event.button.company
@@ -1437,17 +1576,64 @@ class HistoryScreen(Screen):
                     with Vertical(classes="plot_card history_event"):
                         with Horizontal(classes="plot_header"):
                             yield Static(event.text, classes="plot_name")
-                            yield Static(f"Turn {event.turn}", classes="plot_price")
+                            yield Static(f"Round {event.round}", classes="plot_price")
         with Horizontal(id="plots_bar"):
-            yield Static(f"Now: turn [b $accent]{self.game.total_turns + 1}[/]", id="bar_status",
+            yield Static(f"Now: round [b $accent]{self.game.round}[/]", id="bar_status",
                          classes="bar_section")
             yield Button("Back", id="back")
         yield Footer()
 
 
+class VictoryScreen(Screen[None]):
+    """End of the game: the winner and the ranking with each heritage."""
+
+    def __init__(self, result: ShowVictory):
+        super().__init__()
+        # Not "self.task": Screen already has a read-only "task" attribute
+        self.result = result
+
+    def compose(self):
+        task = self.result
+        yield Header()
+        with VerticalScroll(id="victory_menu", classes="form_screen"):
+            with Vertical(id="victory_card", classes="form_card") as card:
+                card.border_title = "Game over"
+                yield Static(f"[b $accent]{task.winner.name}[/] wins!", id="victory_winner")
+                how = {
+                    "heritage": "the highest total heritage when the last round is over",
+                    "wealth": "the first to reach the heritage needed to win",
+                }.get(task.victory, task.victory)
+                yield Static(f"Victory by {task.victory}: {how}.", classes="form_hint")
+                for position, (company, parts) in enumerate(task.ranking, start=1):
+                    kind = "winner" if position == 1 else "owned"
+                    with Vertical(classes=f"plot_card {kind}"):
+                        with Horizontal(classes="plot_header"):
+                            yield Static(f"{position}. {company.name}", classes="plot_name")
+                            yield Static(format_money(parts["total"]), classes="plot_price")
+                        yield Static(
+                            f"Money {format_money(parts['money'])}  ·  Plots {format_money(parts['plots'])}  ·  "
+                            f"Buildings {format_money(parts['buildings'])}  ·  Goods {format_money(parts['goods'])}  ·  "
+                            f"Shares {format_money(parts['shares'])}  ·  "
+                            f"Shareholders' part −{format_money(-parts['shareholders'])}",
+                            classes="plot_meta")
+                with Horizontal(classes="form_buttons"):
+                    yield Button("Main menu", id="victory_close", variant="primary")
+        yield Footer()
+
+    def on_button_pressed(self, event: Button.Pressed):
+        event.stop()
+        self.dismiss(None)
+
+
 class MarketConqueror(App):
     # Path relative to this file (src/ui/textual_ui.py)
     CSS_PATH = "../styles/styles.css"
+
+    # No text selection with the mouse anywhere. The game doesn't need it,
+    # and Textual's selection code crashed when clicking an empty part of a
+    # screen that had just been rebuilt (AttributeError: 'NoneType' object
+    # has no attribute 'region', in Screen._forward_event)
+    ALLOW_SELECT = False
 
     # Installed screens are created once and kept alive when popped,
     # so the values chosen in them are still there when coming back.
@@ -1461,6 +1647,18 @@ class MarketConqueror(App):
         self._pending: Future | None = None
         # Working copy of the company whose turn it is (see ui/turn_draft.py)
         self.turn_draft: TurnDraft
+
+    def _back_to_main_menu(self):
+        """After a game: close every screen above the main menu."""
+        while not isinstance(self.screen, MainMenu) and len(self.screen_stack) > 1:
+            self.pop_screen()
+
+    def notify(self, message, *, title: str = "", **kwargs):
+        """Notifications take one line (see ToastRack in styles.css), so the
+        title goes in the same line as the message: "Can't build Mine: ..."."""
+        if title:
+            message = f"[b]{title}:[/] {message}"
+        super().notify(message, title="", **kwargs)
 
     def on_mount(self):
         self.register_theme(MARKET_DARK)
@@ -1502,6 +1700,7 @@ class MarketConqueror(App):
         inputs = {
             "Starting money": screen.query_one("#starting_money", Input),
             "Total plots": screen.query_one("#total_plots", Input),
+            "Rounds": screen.query_one("#max_rounds", Input),
         }
 
         missing = [name for name, select in selects.items() if select.is_blank()]
@@ -1511,6 +1710,12 @@ class MarketConqueror(App):
             return
 
         # An integer Input still lets you type just "-", so check the numbers
+        # Wealth to win: 0 (or empty) turns that victory off
+        try:
+            wealth_target = max(0, int(screen.query_one("#wealth_target", Input).value or 0))
+        except ValueError:
+            wealth_target = 0
+
         numbers: dict[str, int] = {}
         for name, field in inputs.items():
             try:
@@ -1525,6 +1730,8 @@ class MarketConqueror(App):
             cast(int, selects["Bot level"].value),
             numbers["Starting money"],
             numbers["Total plots"],
+            max_rounds=numbers["Rounds"],
+            wealth_target=wealth_target,
             debug_control_bots=screen.query_one("#debug_control_bots", Checkbox).value,
             debug_show_inventories=screen.query_one("#debug_show_inventories", Checkbox).value,
         )
@@ -1592,6 +1799,11 @@ class MarketConqueror(App):
             return self._show_turn(task)
         if isinstance(task, ShowMessage):
             self.call_from_thread(self.notify, task.text, title=task.title, timeout=6)
+            return None
+        if isinstance(task, ShowVictory):
+            # Wait until the player closes it; then the game thread ends
+            self._wait_for_screen(VictoryScreen(task))
+            self.call_from_thread(self._back_to_main_menu)
             return None
         raise ValueError(f"Unknown UI task: {task!r}")
 

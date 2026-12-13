@@ -23,9 +23,12 @@ if TYPE_CHECKING:
 
 
 EXTERIOR_SURCHARGE = 0.40     # +40% when buying from the exterior
-MAX_PRICE_CHANGE = 0.10       # each turn a price changes between 0% and 10%
-TREND_PROBABILITY = 0.70      # chance of moving in the same direction as last turn
-MIN_PRICE_FRACTION = 0.10     # a price never goes below 10% of its base price
+MAX_PRICE_CHANGE = 0.10       # each round a price changes between 0% and 10%
+TREND_PROBABILITY = 0.70      # chance of moving in the same direction as last round
+REVERSION = 0.10              # each round a price moves 10% of the way back to its
+                              # base price: the further it goes, the stronger the pull
+MIN_PRICE_FRACTION = 0.40     # a price stays between 40% ...
+MAX_PRICE_FRACTION = 2.50     # ... and 250% of its base price
 
 
 @dataclass
@@ -56,16 +59,23 @@ class Market:
     # ---------- Exterior ----------
 
     def update_prices(self) -> None:
-        """Change every exterior price randomly. Called at the start of each turn.
-        A price most likely (TREND_PROBABILITY) keeps going the way it went."""
+        """Change every exterior price randomly. Called at the start of each
+        round. A price most likely (TREND_PROBABILITY) keeps going the way
+        it went, but it's pulled back towards its base price (REVERSION) and
+        kept between MIN_ and MAX_PRICE_FRACTION of it, so prices move in
+        streaks without running away over a long game."""
         for good in GameGoodType:
             keep_trend = self.rng.random() < TREND_PROBABILITY
             direction = self.trends[good] if keep_trend else -self.trends[good]
             change = self.rng.uniform(0, MAX_PRICE_CHANGE) * direction
 
             old_price = self.prices[good]
-            minimum = max(1, round_half_up(good.good.base_price * MIN_PRICE_FRACTION))
-            new_price = max(minimum, round_half_up(old_price * (1 + change)))
+            base = good.good.base_price
+            moved = old_price * (1 + change)
+            moved += (base - moved) * REVERSION
+            minimum = max(1, round_half_up(base * MIN_PRICE_FRACTION))
+            maximum = round_half_up(base * MAX_PRICE_FRACTION)
+            new_price = min(maximum, max(minimum, round_half_up(moved)))
 
             self.prices[good] = new_price
             self.trends[good] = direction

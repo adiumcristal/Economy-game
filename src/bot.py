@@ -15,12 +15,14 @@ decides the actions itself, with simple but sensible logic:
    back its own shares.
 
 The level (1-5) makes bots smarter: less randomness in their choices and
-less money left idle. Their advantages (production, prices) are set on the
-company when the game starts (see set_bot_advantages).
+less money left idle. Level 3 has no advantages (like a player); lower
+levels have disadvantages and higher ones advantages (production, prices),
+set on the company when the game starts (see set_bot_advantages).
 """
 
 from __future__ import annotations
 
+import math
 import random
 
 from engine.buildings import BUILDINGS, Building, BuildingType
@@ -30,18 +32,23 @@ from ui.turn_draft import TurnDraft
 
 
 def set_bot_advantages(company: Company, level: int) -> None:
-    """Level 1: no advantages. Level 5: +20% production, buys 12% cheaper
-    and sells 12% better."""
-    company.production_bonus = 0.05 * (level - 1)
-    company.buy_discount = 0.03 * (level - 1)
-    company.sell_bonus = 0.03 * (level - 1)
+    """Level 3 is the middle: no advantages, the same as a player.
+    Below it, disadvantages; above it, advantages:
+      level 1: -10% production, pays 6% more, gets 6% less when selling
+      level 5: +10% production, pays 6% less, gets 6% more when selling"""
+    company.production_bonus = 0.05 * (level - 3)
+    company.buy_discount = 0.03 * (level - 3)
+    company.sell_bonus = 0.03 * (level - 3)
 
 
 class Bot:
-    def __init__(self, draft: TurnDraft, level: int, rng: random.Random):
+    def __init__(self, draft: TurnDraft, level: int, rng: random.Random, rounds_left: int = 500):
         self.draft = draft
         self.level = level
         self.rng = rng
+        # An investment is worth it if it pays itself back well before the
+        # end of the game: the longer the game still is, the more patient
+        self.max_payback = max(20, rounds_left / 3)
         self.market = draft.goods_market
         # Money it always keeps (smarter bots keep less idle)
         self.reserve = 100_000 + 75_000 * (5 - level)
@@ -66,7 +73,7 @@ class Bot:
         minus inputs (a bit more expensive, they may have to be bought)."""
         boost = self.draft.boost(plot, building_type)
         outputs = sum(self.market.price(g) * n for g, n in Building.output_at(building_type, level, boost))
-        inputs = sum(self.market.price(g) * n * 1.2 for g, n in building_type.inputs)
+        inputs = sum(self.market.price(g) * n * 1.2 for g, n in Building.inputs_at(building_type, level))
         return outputs - inputs
 
     def needed_goods(self) -> dict[GameGoodType, int]:
@@ -75,8 +82,8 @@ class Bot:
         keep: dict[GameGoodType, int] = {}
         for plot in self.company.plots:
             for building in plot.buildings:
-                for good, amount in building.building_type.inputs:
-                    keep[good] = keep.get(good, 0) + amount * 2
+                for good, amount in building.real_inputs:
+                    keep[good] = keep.get(good, 0) + math.ceil(amount * 2)
                 for tool, _ in building.building_type.tools:
                     keep[tool] = 10**9
         keep[GameGoodType.DRILL] = 10**9
@@ -90,10 +97,13 @@ class Bot:
         for _ in range(3):  # a few buildings per turn at most
             if not self.build_best():
                 break
+        if self.expand_for_best_building():
+            self.build_best()
         self.upgrade_best()
         self.maybe_buy_plot()
         self.mine()
         self.invest()
+        self.maybe_sabotage()
 
     def turn_on_buildings(self) -> None:
         for plot in self.company.plots:
@@ -129,6 +139,56 @@ class Bot:
         _, plot, building_type = max(options, key=lambda o: o[0])
         return self.draft.buy_materials_and_build(plot, building_type) is None
 
+    def expand_for_best_building(self) -> bool:
+        """When there's no space for a good building, expand the plot where
+        the best one would go (as long as it's affordable)."""
+        if self.spare_money < self.reserve:
+            return False
+        options = []
+        for plot in self.company.plots:
+            free = self.draft.plot_size(plot) - self.draft.used_space(plot)
+            for building_type in BUILDINGS.values():
+                if not self.draft.can_build_type(plot, building_type):
+                    continue
+                need = building_type.size - free
+                if need <= 0:
+                    continue  # it already fits: build_best handles it
+                profit = self.profit_per_turn(plot, building_type)
+                if profit <= 0:
+                    continue
+                expansion = sum(plot.expansion_cost(self.draft.pending_expansions(plot) + i) for i in range(need))
+                cost = expansion + self.draft.missing_materials_cost(building_type)
+                if cost > self.spare_money * 0.6:
+                    continue
+                options.append((profit / (cost + building_type.manpower * 1000) * self.noise(), plot, need))
+        if not options:
+            return False
+        _, plot, need = max(options, key=lambda o: o[0])
+        for _ in range(need):
+            if self.draft.expand(plot):
+                return False
+        return True
+
+    def maybe_sabotage(self) -> None:
+        """Sometimes, sabotage the most valuable building of the strongest
+        rival (higher levels do it more often)."""
+        if self.spare_money < 1_000_000 or self.rng.random() > 0.015 * self.level:
+            return
+        me = self.draft.original
+
+        def strength(company):  # rough size of a company: its plots and buildings
+            return sum(plot.price + sum(self.draft.sabotage_cost(b) for b in plot.buildings)
+                       for plot in company.plots)
+        rivals = [c for c in self.draft.companies if c is not me and any(p.buildings for p in c.plots)]
+        if not rivals:
+            return
+        rival = max(rivals, key=strength)
+        targets = [(self.draft.sabotage_cost(b), plot, b) for plot in rival.plots for b in plot.buildings]
+        affordable = [t for t in targets if t[0] <= self.spare_money * 0.2]
+        if affordable:
+            _, plot, building = max(affordable, key=lambda t: t[0])
+            self.draft.sabotage(rival, plot, building)
+
     def upgrade_best(self) -> None:
         if self.spare_money < self.reserve:
             return
@@ -140,8 +200,13 @@ class Bot:
                     continue
                 gain = (self.profit_per_turn(plot, building.building_type, building.level + 1)
                         - self.profit_per_turn(plot, building.building_type, building.level))
-                cost = self.draft.missing_materials_cost(building.building_type)
-                if gain > 0 and cost <= self.spare_money:
+                utype = self.draft.upgrade_type(building)
+                # Full cost of the upgrade (materials it has count too) +
+                # some value for the manpower: diminishing upgrades are only
+                # chosen when they really pay off (good plots)
+                cost = sum(self.market.price(g) * n for g, n in utype.materials) + utype.manpower * 2500
+                if gain > 0 and self.draft.missing_materials_cost(utype) <= self.spare_money \
+                        and cost / gain < self.max_payback:
                     options.append((gain / (cost + 1) * self.noise(), building))
         if options:
             _, building = max(options, key=lambda o: o[0])

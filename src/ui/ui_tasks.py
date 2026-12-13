@@ -16,3 +16,13 @@ class ShowMessage(UITask):
     def __init__(self, title: str, text: str):
         self.title = title
         self.text = text
+
+
+class ShowVictory(UITask):
+    """The game is over: shows the winner and the ranking. The UI returns
+    when the player has seen it."""
+
+    def __init__(self, winner, victory: str, ranking):
+        self.winner = winner      # the Company that won
+        self.victory = victory    # how: "heritage"...
+        self.ranking = ranking    # [(company, heritage parts)], best first

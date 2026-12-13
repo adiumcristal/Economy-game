@@ -113,6 +113,9 @@ class Plot:
 
         self.buildings: list[Building] = []
 
+        # Times it has been expanded (+1 space each), see expansion_cost
+        self.expansions: int = 0
+
         # River, forest, mountains... (random if not given): they give some
         # buildings a production bonus on this plot, see plot_features.py
         self.features: list[PlotFeature] = features if features is not None else random_features(rng)
@@ -121,12 +124,27 @@ class Plot:
         """Production bonus this plot gives a building type: 0.5 = +50%."""
         return sum(f.boost_for(building_type) for f in self.features)
 
+    # Price of a plot (see price):
+    BASE_PRICE = 100_000        # small, so space costs about the same in any size
+    PRICE_PER_SIZE = 40_000     # each unit of space
+    RESOURCE_SHARE = 0.25       # resources count for 25% of their goods' value:
+                                # mining them already costs manpower
+
+    # Expanding a plot (+1 space): the first time it costs PRICE_PER_SIZE,
+    # and each expansion of the same plot costs EXPANSION_GROWTH times more
+    EXPANSION_GROWTH = 1.10
+
+    def expansion_cost(self, already: int = 0) -> int:
+        """Cost of the next expansion, after `already` more (pending ones)."""
+        return round(self.PRICE_PER_SIZE * self.EXPANSION_GROWTH ** (self.expansions + already))
+
     @property
     def price(self) -> int:
-        self._price= 500000
-        self._price += self.size*40000
+        self._price = self.BASE_PRICE + self.size * self.PRICE_PER_SIZE
         for resource in self.resources:
-            self._price += int(resource.resource_type.resource.good.good.base_price*0.8*resource.amount)
+            good_price = resource.resource_type.resource.good.good.base_price
+            self._price += int(good_price * self.RESOURCE_SHARE * resource.amount)
+        # Each feature adds what its bonus is really worth (plot_features.py)
         self._price += sum(feature.value for feature in self.features)
         return self._price
         

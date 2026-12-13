@@ -638,3 +638,93 @@ PlotInfoDialog {
 .history_event .plot_name {
     width: 1fr;
 }
+
+/* ---------- Notifications (toasts) ---------- */
+/* Textual puts them at the bottom right, on top of the Back button. Here
+   they use the strip of the money line (top right), where no screen has
+   buttons: one line each, at most 2 at a time (the rest wait their turn) */
+ToastRack {
+    dock: top;
+    align: right top;
+    margin-top: 1;
+    margin-bottom: 0;
+    max-height: 2;
+    overflow: hidden hidden;
+}
+
+Toast {
+    width: 70;
+    max-width: 50%;
+    height: 1;
+    margin: 0;
+    padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+
+/* "Next level: ..." line of a built building */
+.next_level {
+    color: $text-muted;
+}
+
+/* ---------- Rounds bar (turn screen) ---------- */
+
+#rounds_bar {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#rounds_text {
+    width: auto;
+    margin-right: 2;
+}
+
+#rounds_progress {
+    width: 1fr;
+}
+
+/* The bar fills the free space; its filled part in gold */
+#rounds_progress Bar {
+    width: 1fr;
+}
+
+#rounds_progress Bar > .bar--bar {
+    color: $accent;
+    background: $panel-lighten-2;
+}
+
+#rounds_left {
+    width: auto;
+    margin-left: 2;
+}
+
+/* ---------- Victory screen ---------- */
+
+#victory_winner {
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+/* The winner: gold stripe */
+.plot_card.winner {
+    border-left: tall $accent;
+}
+
+/* Here the buttons follow the ranking (not stuck to the bottom) */
+#victory_card .form_buttons {
+    dock: none;
+    margin-top: 1;
+}
+
+/* ---------- Expand plots / sabotage ---------- */
+
+/* "Expand: +1 space for ..." row of your plot cards */
+.expand_row {
+    margin-top: 1;
+}
+
+SabotageDialog {
+    align: center middle;
+    background: $background 60%;
+}
