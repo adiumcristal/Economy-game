@@ -1,5 +1,11 @@
 from engine.plots import Plot
+from engine.goods import GameGoodType
 from enum import Enum, auto
+
+# With 100% of a company you get this part of its profit (25%). It's low
+# on purpose: the company always keeps most of what it earns
+DIVIDEND_RATE = 0.25
+
 
 class CompanyType(Enum):
     PLAYER = auto()
@@ -10,7 +16,8 @@ class Company:
 
     counter: int = 0
 
-    def __init__(self, name: str = "", type: CompanyType = CompanyType.BOT, money: int = 1000000, plots: list[Plot] | None = None) -> None:
+    def __init__(self, name: str = "", type: CompanyType = CompanyType.BOT, money: int = 300000, plots: list[Plot] | None = None,
+                 inventory: dict[GameGoodType, int] | None = None) -> None:
 
         if not isinstance(money, int):
             raise Exception("Money must be an integer")
@@ -23,7 +30,24 @@ class Company:
 
         self._money: int = money
         self._plots: list[Plot] = plots if plots is not None else []
-        self.type = type
+        self.type:CompanyType = type
+        # Manpower available each turn to build. It doesn't carry over:
+        # every turn starts with the full amount again
+        self.manpower_per_turn: int = 100
+        # Manpower available in the current turn: the turn's total minus what
+        # buildings under construction took automatically (set by Game)
+        self.manpower: int = self.manpower_per_turn
+
+        # Who owns part of this company: {other company: percent (1-100)}.
+        # Between all of them, at most 100%
+        self.shareholders: dict["Company", int] = {}
+        # Money earned and spent since this company last paid its investors
+        # (see Game._pay_dividends)
+        self.income: int = 0
+        self.spending: int = 0
+        # Goods the company owns: {good: amount}. A good that isn't in the
+        # dict is the same as having 0 of it.
+        self.inventory: dict[GameGoodType, int] = dict(inventory) if inventory else {}
 
     @property
     def money(self) -> int:
@@ -47,3 +71,38 @@ class Company:
     @property
     def plots(self) -> list[Plot]:
         return self._plots
+
+    def copy(self) -> "Company":
+        """A copy to work with without changing this company.
+
+        The copy has its own plot list (adding/removing plots doesn't touch
+        the original), but the Plot objects inside are the same ones, so they
+        can still be compared with `is` against the game's plots."""
+        new_company = Company(name=self.name, type=self.type, money=self.money, plots=list(self.plots),
+                              inventory=self.inventory)  # Company() makes its own copy of the dict
+        new_company.manpower_per_turn = self.manpower_per_turn
+        new_company.manpower = self.manpower
+        return new_company
+
+    def amount_of(self, good: GameGoodType) -> int:
+        """How many units of a good the company has (0 if none)."""
+        return self.inventory.get(good, 0)
+
+    def calculate_value(self, market=None) -> int:
+        """Value of the company: its plots plus its goods at the exterior
+        market price (money doesn't count). Without a market, only plots."""
+        total_value = 0
+
+        for plot in self.plots:
+            total_value += plot.price
+
+        if market is not None:
+            for good, amount in self.inventory.items():
+                total_value += market.price(good) * amount
+
+        return total_value
+
+    @property
+    def owned_by_others(self) -> int:
+        """Percent of this company owned by other companies."""
+        return sum(self.shareholders.values())

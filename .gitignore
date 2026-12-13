@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# LibreOffice lock files
+.~lock.*#

@@ -32,6 +32,11 @@ class GameGoodType(Enum):
     COPPER = auto()
     DIAMOND = auto()
     COW = auto()
+    WOOD = auto()
+    ROCK = auto()
+    DRILL = auto()
+    FOOD = auto()
+    STEEL = auto()
 
     @property
     def good(self) -> Good:

@@ -1,0 +1,663 @@
+"""Working copy of a company during its turn.
+
+The UI changes this draft while the player buys, sells or cancels. The real
+Company in Game is never touched: the draft only records Actions, which are
+handed to Game when the turn ends.
+"""
+
+from engine.actions import (Action, BuyPlot, SellPlot, BuildBuilding, BuyGood, SellGood, InvestIn,
+                            SellShares, BuyBackShares, UpgradeBuilding, SetBuildingOptions,
+                            MineResource)
+from engine.buildings import REQUIRED, ToolsList
+import math
+from engine.buildings import Building
+from engine.companies import DIVIDEND_RATE
+from engine.buildings import round_half_up
+from engine.buildings import BuildingType, GoodsList
+from engine.companies import Company
+from engine.goods import GameGoodType
+from engine.market import Market, Listing
+from engine.plots import Plot
+
+
+def _contains(plots: list[Plot], plot: Plot) -> bool:
+    """`plot in plots`, but comparing identity (the very same Plot object)."""
+    return any(p is plot for p in plots)
+
+
+class TurnDraft:
+    def __init__(self, company: Company, market: list[Plot], goods_market: Market,
+                 companies: list[Company] | None = None) -> None:
+        self.companies: list[Company] = companies or []  # every company in the game
+        self.original = company          # the real company: read only
+        self._market = market            # the game's plots for sale: read only
+        self.goods_market = goods_market # exterior/interior goods: read only
+        self.actions: list[Action] = []
+        self.company: Company = company.copy()
+        self._rebuild()
+
+    # ---------- What the turn looks like right now ----------
+
+    @property
+    def bought(self) -> list[Plot]:
+        """Plots bought this turn (pending)."""
+        return [a.plot for a in self.actions if isinstance(a, BuyPlot)]
+
+    @property
+    def sold(self) -> list[Plot]:
+        """Plots sold this turn (pending)."""
+        return [a.plot for a in self.actions if isinstance(a, SellPlot)]
+
+    @property
+    def for_sale(self) -> list[Plot]:
+        """Market plots that haven't been bought this turn."""
+        bought = self.bought
+        return [p for p in self._market if not _contains(bought, p)]
+
+    def is_pending_buy(self, plot: Plot) -> bool:
+        return _contains(self.bought, plot)
+
+    def is_pending_sale(self, plot: Plot) -> bool:
+        return _contains(self.sold, plot)
+
+    # ---------- Changes ----------
+
+    def buy(self, plot: Plot) -> bool:
+        """Buy a plot. Returns False if there isn't enough money.
+        Buying back a plot sold this turn just undoes that sale."""
+        if self.is_pending_sale(plot):
+            return self.cancel(plot)
+        if self.company.money <= plot.price:
+            return False
+        self.actions.append(BuyPlot(plot))
+        self._rebuild()
+        return True
+
+    def sell(self, plot: Plot) -> bool:
+        """Sell a plot. Returns False if it's the company's last plot.
+        Selling a plot bought this turn just undoes that purchase.
+        Buildings ordered this turn on it are cancelled too."""
+        if len(self.company.plots) <= 1:
+            return False
+        without_builds = [a for a in self.actions
+                          if not (isinstance(a, BuildBuilding) and a.plot is plot)]
+        if self.is_pending_buy(plot):
+            return self._try([a for a in without_builds
+                              if not (isinstance(a, BuyPlot) and a.plot is plot)])
+        return self._try(without_builds + [SellPlot(plot)])
+
+    def cancel(self, plot: Plot) -> bool:
+        """Undo the pending purchase or sale of this plot.
+        Returns False if that would leave negative money (see _try)."""
+        return self._try([
+            a for a in self.actions
+            if not (isinstance(a, (BuyPlot, SellPlot)) and a.plot is plot)
+        ])
+
+    # ---------- Buildings ----------
+
+    def pending_builds(self, plot: Plot) -> list[BuildBuilding]:
+        """Buildings ordered this turn on this plot (not built yet)."""
+        return [a for a in self.actions if isinstance(a, BuildBuilding) and a.plot is plot]
+
+    def used_space(self, plot: Plot) -> int:
+        """Space taken on the plot: its buildings (with their upgrades),
+        buildings ordered this turn and upgrades ordered this turn."""
+        built = sum(b.space for b in plot.buildings)
+        pending = sum(a.building_type.size for a in self.pending_builds(plot))
+        upgrades = sum(math.ceil(a.building.building_type.size / 2) for a in self.actions
+                       if isinstance(a, UpgradeBuilding) and any(a.building is b for b in plot.buildings))
+        return built + pending + upgrades
+
+    def plot_of(self, building: Building) -> Plot | None:
+        for plot in self.company.plots:
+            if any(b is building for b in plot.buildings):
+                return plot
+        return None
+
+    def building_types_on(self, plot: Plot) -> list[BuildingType]:
+        """Types already on the plot: built or pending."""
+        built = [b.building_type for b in plot.buildings]
+        pending = [a.building_type for a in self.pending_builds(plot)]
+        return built + pending
+
+    def can_build_type(self, plot: Plot, building_type: BuildingType) -> bool:
+        """Only one building of each type per plot."""
+        return not any(t is building_type for t in self.building_types_on(plot))
+
+    def missing_materials(self, building_type: BuildingType) -> GoodsList:
+        """Materials the company lacks to build this: [(good, how many are missing)].
+        An empty list means it has everything."""
+        missing: GoodsList = []
+        for good, needed in building_type.materials:
+            have = self.company.amount_of(good)
+            if have < needed:
+                missing.append((good, needed - have))
+        return missing
+
+    # ---------- Manpower ----------
+
+    # ---------- Tools ----------
+    # Each tool can be used once per turn (to build, upgrade or mine one
+    # unit). Used tools are counted from this turn's actions.
+
+    def tools_used(self, tool: GameGoodType) -> int:
+        return sum(getattr(a, "tools_used", {}).get(tool, 0) for a in self.actions)
+
+    def free_tools(self, tool: GameGoodType) -> int:
+        """Units of a tool not used yet this turn."""
+        return self.company.amount_of(tool) - self.tools_used(tool)
+
+    def helpful_tool(self, tools: ToolsList) -> GameGoodType | None:
+        """The best free tool (lowest multiplier) among optional ones, or None."""
+        options = [(m, t) for t, m in tools if m != REQUIRED and self.free_tools(t) > 0]
+        return min(options, key=lambda o: o[0])[1] if options else None
+
+    def missing_required_tools(self, tools: ToolsList, units: int = 1) -> list[GameGoodType]:
+        """Required tools without enough free units (one per unit)."""
+        return [t for t, m in tools if m == REQUIRED and self.free_tools(t) < units]
+
+    # ---------- Manpower ----------
+
+    def manpower_cost(self, building_type: BuildingType, use_tool: bool = True) -> int | None:
+        """Manpower this building needs. With use_tool, the best free
+        helpful tool lowers it. None if a required tool isn't free."""
+        if self.missing_required_tools(building_type.tools):
+            return None
+        tool = self.helpful_tool(building_type.tools) if use_tool else None
+        return building_type.manpower_with(tool) if tool else building_type.manpower
+
+    def _tools_for(self, building_type: BuildingType, use_tool: bool) -> dict:
+        """Tools a build/upgrade uses: the required ones and, if chosen, the best helpful one."""
+        used = {t: 1 for t, m in building_type.tools if m == REQUIRED}
+        tool = self.helpful_tool(building_type.tools) if use_tool else None
+        if tool:
+            used[tool] = used.get(tool, 0) + 1
+        return used
+
+    @property
+    def manpower_left(self) -> int:
+        """Manpower still available this turn: the turn's total minus what
+        buildings, upgrades and mining use."""
+        return self.company.manpower - sum(
+            a.manpower for a in self.actions if isinstance(a, (BuildBuilding, UpgradeBuilding, MineResource))
+        )
+
+    # ---------- Mining ----------
+
+    def resource_left(self, resource) -> int:
+        """Units of a plot resource left, counting what was mined this turn."""
+        mined = sum(a.amount for a in self.actions if isinstance(a, MineResource) and a.resource is resource)
+        return resource.amount - mined
+
+    def mining_cost(self, resource, amount: int, use_tools: bool) -> tuple[int, dict] | None:
+        """(manpower, tools used) to mine `amount` units. Each free helpful
+        tool helps one unit (best tools first). None if there aren't enough
+        free required tools (one per unit)."""
+        rtype = resource.resource_type.resource
+        if self.missing_required_tools(rtype.tools, amount):
+            return None
+        used = {t: amount for t, m in rtype.tools if m == REQUIRED}
+        total = 0.0
+        helped = 0
+        if use_tools:
+            for multiplier, tool in sorted((m, t) for t, m in rtype.tools if m != REQUIRED):
+                n = min(amount - helped, self.free_tools(tool) - used.get(tool, 0))
+                if n > 0:
+                    used[tool] = used.get(tool, 0) + n
+                    total += n * rtype.manpower * multiplier
+                    helped += n
+        total += (amount - helped) * rtype.manpower
+        return round_half_up(total), used
+
+    def mining_problem(self, resource, amount: int, use_tools: bool) -> str | None:
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if amount > self.resource_left(resource):
+            return f"There are only {self.resource_left(resource)} left."
+        cost = self.mining_cost(resource, amount, use_tools)
+        if cost is None:
+            tools = ", ".join(t.good.name for t, m in resource.resource_type.resource.tools if m == REQUIRED)
+            return f"You need a free {tools} for each unit."
+        if cost[0] > self.manpower_left:
+            return f"Not enough manpower: it needs {cost[0]}, you have {self.manpower_left} left."
+        return None
+
+    def mine(self, plot: Plot, resource, amount: int, use_tools: bool) -> str | None:
+        problem = self.mining_problem(resource, amount, use_tools)
+        if problem:
+            return problem
+        manpower, tools = self.mining_cost(resource, amount, use_tools)
+        self.actions.append(MineResource(plot, resource, amount, manpower, tools))
+        self._rebuild()
+        return None
+
+    # ---------- Building ----------
+
+    def build_problem(self, plot: Plot, building_type: BuildingType) -> str | None:
+        """Why this building can't be built here, or None if it can."""
+        if not self.can_build_type(plot, building_type):
+            return f"There's already a {building_type.name} on this plot."
+        if self.used_space(plot) + building_type.size > plot.size:
+            return "There isn't enough space on this plot."
+        missing = self.missing_materials(building_type)
+        if missing:
+            listed = ", ".join(f"{good.good.name} ×{amount}" for good, amount in missing)
+            return f"Not enough materials. Missing: {listed}"
+        if self.missing_required_tools(building_type.tools):
+            tools = ", ".join(t.good.name for t in self.missing_required_tools(building_type.tools))
+            return f"Needs a free {tools} (1 use per turn)"
+        # Not enough manpower isn't a problem: it's finished in later turns
+        return None
+
+    def materials_purchase_plan(self, building_type: BuildingType) -> list[tuple[GameGoodType, int, Listing | None]]:
+        """How to buy the missing materials as cheaply as possible:
+        [(good, amount, listing)], listing=None means the exterior market.
+        The interior is cheaper (no +40%), so it takes from other companies'
+        listings first and only buys the rest in the exterior."""
+        plan: list[tuple[GameGoodType, int, Listing | None]] = []
+        for good, missing in self.missing_materials(building_type):
+            for listing in self.others_listings():
+                if missing == 0:
+                    break
+                if listing.good is not good:
+                    continue
+                taken = min(missing, self.listing_available(listing))
+                if taken > 0:
+                    plan.append((good, taken, listing))
+                    missing -= taken
+            if missing > 0:
+                plan.append((good, missing, None))
+        return plan
+
+    def plan_cost(self, plan: list[tuple[GameGoodType, int, Listing | None]]) -> int:
+        return sum(
+            amount * (self.goods_market.interior_price(good) if listing
+                      else self.goods_market.exterior_buy_price(good))
+            for good, amount, listing in plan
+        )
+
+    def missing_materials_cost(self, building_type: BuildingType) -> int:
+        """What buying the missing materials costs (interior first, then exterior)."""
+        return self.plan_cost(self.materials_purchase_plan(building_type))
+
+    def buy_materials_and_build(self, plot: Plot, building_type: BuildingType, use_tool: bool = True) -> str | None:
+        """Buy the missing materials (interior first) and build. All or
+        nothing: if any step fails, nothing changes. Returns None if it
+        worked, or the reason it didn't."""
+        return self._buy_materials_then(
+            building_type,
+            lambda: None if self.build(plot, building_type, use_tool)
+            else (self.build_problem(plot, building_type) or "It can't be built."),
+        )
+
+    def buy_materials_and_upgrade(self, building: Building, use_tool: bool = True) -> str | None:
+        """Same as buy_materials_and_build, but upgrading a building."""
+        return self._buy_materials_then(building.building_type, lambda: self.upgrade(building, use_tool))
+
+    def _buy_materials_then(self, building_type: BuildingType, then) -> str | None:
+        cost = self.missing_materials_cost(building_type)
+        if cost > self.company.money:
+            return f"You need {cost} € and you have {self.company.money} €."
+        before = list(self.actions)
+        for good, amount, listing in self.materials_purchase_plan(building_type):
+            if self.buy_good(good, amount, exterior=listing is None, listing=listing):
+                self.actions = before
+                self._rebuild()
+                return "Couldn't buy the materials."
+        error = then()
+        if error:
+            self.actions = before
+            self._rebuild()
+        return error
+
+    # ---------- Upgrades and building options ----------
+
+    def pending_upgrade(self, building: Building) -> UpgradeBuilding | None:
+        for a in self.actions:
+            if isinstance(a, UpgradeBuilding) and a.building is building:
+                return a
+        return None
+
+    def upgrade_problem(self, building: Building) -> str | None:
+        """Why this building can't be upgraded now, or None if it can."""
+        if building.under_construction:
+            return "It's still under construction."
+        if building.upgrading or self.pending_upgrade(building):
+            return "It's already being upgraded."
+        if not building.can_upgrade:
+            return "It's already at the maximum level."
+        missing = self.missing_materials(building.building_type)
+        if missing:
+            listed = ", ".join(f"{good.good.name} ×{amount}" for good, amount in missing)
+            return f"Not enough materials. Missing: {listed}"
+        plot = self.plot_of(building)
+        extra = math.ceil(building.building_type.size / 2)
+        if plot and self.used_space(plot) + extra > plot.size:
+            return f"There isn't enough space on this plot: the upgrade needs {extra} more."
+        if self.missing_required_tools(building.building_type.tools):
+            tools = ", ".join(t.good.name for t in self.missing_required_tools(building.building_type.tools))
+            return f"Needs a free {tools} (1 use per turn)"
+        return None
+
+    def upgrade(self, building: Building, use_tool: bool = True) -> str | None:
+        """Upgrade a building one level: same materials and manpower as
+        building it. Returns None if it worked, or the reason it didn't."""
+        problem = self.upgrade_problem(building)
+        if problem:
+            return problem
+        cost = self.manpower_cost(building.building_type, use_tool)
+        action = UpgradeBuilding(building, manpower=min(cost, self.manpower_left), cost=cost)
+        action.tools_used = self._tools_for(building.building_type, use_tool)
+        self.actions.append(action)
+        self._rebuild()
+        return None
+
+    def cancel_upgrade(self, building: Building) -> None:
+        self.actions = [a for a in self.actions
+                        if not (isinstance(a, UpgradeBuilding) and a.building is building)]
+        self._rebuild()
+
+    def options_of(self, building: Building) -> tuple[bool, bool]:
+        """(active, autosell) of a building, counting this turn's changes."""
+        for a in reversed(self.actions):
+            if isinstance(a, SetBuildingOptions) and a.building is building:
+                return a.active, a.autosell
+        return building.active, building.autosell
+
+    def set_options(self, building: Building, active: bool, autosell: bool) -> None:
+        # Only the last change matters: replace any earlier one
+        self.actions = [a for a in self.actions
+                        if not (isinstance(a, SetBuildingOptions) and a.building is building)]
+        if (active, autosell) != (building.active, building.autosell):
+            self.actions.append(SetBuildingOptions(building, active, autosell))
+
+    # ---------- Expected income ----------
+
+    def expected_income(self) -> int:
+        """Money expected at the end of the turn: what the active buildings
+        with autosell will put on sale (at today's price) plus your part of
+        the profit the companies you invested in have made so far."""
+        market = self.goods_market
+        total = 0
+        for plot in self.company.plots:
+            for building in plot.buildings:
+                active, autosell = self.options_of(building)
+                if active and autosell and not building.under_construction:
+                    # An upgrade finished this turn already produces at the new level
+                    upgrade = self.pending_upgrade(building)
+                    level = building.level + (1 if upgrade and not upgrade.remaining else 0)
+                    total += sum(market.price(good) * amount
+                                 for good, amount in Building.output_at(building.building_type, level))
+        for company in self.companies:
+            percent = self.my_share_of(company)
+            if company is self.original or percent == 0:
+                continue
+            profit = max(0, company.income - company.spending)
+            total += round_half_up(profit * percent / 100 * DIVIDEND_RATE)
+        return total
+
+    def build(self, plot: Plot, building_type: BuildingType, use_tool: bool = True) -> bool:
+        """Order a building on a plot. Returns False if it can't be built
+        (see build_problem for the reason)."""
+        if self.build_problem(plot, building_type):
+            return False
+        # The cost is fixed when ordering it, with the free tools chosen now.
+        # This turn it takes all the manpower it can; the rest, later turns
+        cost = self.manpower_cost(building_type, use_tool)
+        action = BuildBuilding(plot, building_type, manpower=min(cost, self.manpower_left), cost=cost)
+        action.tools_used = self._tools_for(building_type, use_tool)
+        self.actions.append(action)
+        self._rebuild()  # spends the materials in the copy
+        return True
+
+    def cancel_build(self, action: BuildBuilding) -> None:
+        """Undo one pending building (the exact one, even if there are two
+        of the same type on the plot)."""
+        self.actions = [a for a in self.actions if a is not action]
+        self._rebuild()  # gives the materials back
+
+    # ---------- Goods ----------
+
+    def pending_goods(self) -> list[BuyGood | SellGood]:
+        """Goods bought or sold this turn (not sent to the game yet)."""
+        return [a for a in self.actions if isinstance(a, (BuyGood, SellGood))]
+
+    def pending_sales(self) -> list[SellGood]:
+        """Goods put on sale this turn: they can still be bought back."""
+        return [a for a in self.actions if isinstance(a, SellGood)]
+
+    def buy_back_sale(self, sale: SellGood, amount: int) -> str | None:
+        """"Buy" your own goods put on sale this turn: cancels (part of) that
+        sale for free. Returns None if it worked, or the reason it didn't."""
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if amount > sale.amount:
+            return f"You only put {sale.amount} {sale.good.good.name} on sale."
+        if amount == sale.amount:
+            self.actions = [a for a in self.actions if a is not sale]
+        else:
+            sale.amount -= amount
+        self._rebuild()
+        return None
+
+    def good_cost(self, action: BuyGood) -> int:
+        """What a goods purchase costs. Prices don't change during a turn."""
+        if action.exterior:
+            unit = self.goods_market.exterior_buy_price(action.good)
+        else:
+            unit = self.goods_market.interior_price(action.good)
+        return unit * action.amount
+
+    def others_listings(self) -> list[Listing]:
+        """Interior listings of other companies, each one separately."""
+        return [l for l in self.goods_market.listings if l.seller is not self.original]
+
+    def listing_available(self, listing: Listing) -> int:
+        """Units of one listing still available: its amount minus what this
+        company already bought from it this turn."""
+        already = sum(a.amount for a in self.pending_goods()
+                      if isinstance(a, BuyGood) and a.listing is listing)
+        return listing.amount - already
+
+    def buy_good(self, good: GameGoodType, amount: int, exterior: bool, listing: Listing | None = None) -> str | None:
+        """Buy goods from the exterior, or from one interior listing.
+        Returns None if it worked, or the reason it didn't."""
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if not exterior:
+            available = self.listing_available(listing)
+            if amount > available:
+                return f"{listing.seller.name} only has {available} {good.good.name} left."
+        action = BuyGood(good, amount, exterior, listing)
+        if self.good_cost(action) > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(action)
+        self._rebuild()
+        return None
+
+    def sell_good(self, good: GameGoodType, amount: int) -> str | None:
+        """Sell goods (to the interior market). Returns None if it worked,
+        or the reason it didn't."""
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if amount > self.company.amount_of(good):
+            return f"You only have {self.company.amount_of(good)} {good.good.name}."
+        if not self._try(self.actions + [SellGood(good, amount)]):
+            return f"You've already used some of those {good.good.name} this turn."
+        return None
+
+    def cancel_action(self, action: Action) -> bool:
+        """Undo one pending action. Returns False if that's not possible
+        because it would leave negative money or goods (see _try)."""
+        return self._try([a for a in self.actions if a is not action])
+
+    # ---------- Other companies: shares ----------
+
+    def shareholders_of(self, company: Company) -> dict[Company, int]:
+        """Who owns how much of `company`, counting this turn's actions."""
+        shares = dict(company.shareholders)
+        me = self.original
+        for a in self.actions:
+            if isinstance(a, InvestIn) and a.target is company:
+                shares[me] = shares.get(me, 0) + a.percent
+            elif isinstance(a, SellShares) and a.target is company:
+                shares[me] -= a.percent
+            elif isinstance(a, BuyBackShares) and company is me:
+                shares[a.holder] -= a.percent
+        return {holder: p for holder, p in shares.items() if p > 0}
+
+    def my_share_of(self, company: Company) -> int:
+        return self.shareholders_of(company).get(self.original, 0)
+
+    def company_value(self, company: Company) -> int:
+        """Plots + goods at market price (no money). Yours includes this turn's changes."""
+        real = self.company if company is self.original else company
+        return real.calculate_value(self.goods_market)
+
+    def shares_price(self, company: Company, percent: int) -> int:
+        """What `percent` of a company costs (or pays) at its current value."""
+        return round_half_up(self.company_value(company) * percent / 100)
+
+    def max_invest(self, company: Company) -> int:
+        """Percent of a company still available to buy (100% between all)."""
+        return 100 - sum(self.shareholders_of(company).values())
+
+    def money_of(self, company: Company) -> int:
+        """Money of another company, counting this turn's share deals with it."""
+        money = company.money
+        for a in self.actions:
+            if isinstance(a, InvestIn) and a.target is company:
+                money += a.cost
+            elif isinstance(a, SellShares) and a.target is company:
+                money -= a.price
+            elif isinstance(a, BuyBackShares) and a.holder is company:
+                money += a.price
+        return money
+
+    def invest_problem(self, company: Company, percent: int) -> str | None:
+        if company is self.original:
+            return "You can't invest in your own company."
+        if self.shareholders_of(self.original).get(company, 0) > 0:
+            return (f"{company.name} owns part of your company: you can't invest in it, "
+                    f"but you can buy that part back.")
+        if percent <= 0:
+            return "The percent must be 1 or more."
+        if percent > self.max_invest(company):
+            return f"Only {self.max_invest(company)}% of {company.name} is still available."
+        if self.company_value(company) <= 0:
+            return f"{company.name} has no value yet."
+        if self.shares_price(company, percent) > self.company.money:
+            return "You don't have enough money."
+        return None
+
+    def invest(self, company: Company, percent: int) -> str | None:
+        """Buy `percent` of another company. None if it worked, else the reason."""
+        problem = self.invest_problem(company, percent)
+        if problem:
+            return problem
+        self.actions.append(InvestIn(company, percent, self.shares_price(company, percent)))
+        self._rebuild()
+        return None
+
+    def sell_shares(self, company: Company, percent: int) -> str | None:
+        """Sell back part of what you own of another company: it pays you."""
+        if percent <= 0:
+            return "The percent must be 1 or more."
+        if percent > self.my_share_of(company):
+            return f"You only own {self.my_share_of(company)}% of {company.name}."
+        price = self.shares_price(company, percent)
+        if price > self.money_of(company):
+            return f"{company.name} doesn't have enough money to pay you {price} €."
+        self.actions.append(SellShares(company, percent, price))
+        self._rebuild()
+        return None
+
+    def buy_back_shares(self, holder: Company, percent: int) -> str | None:
+        """Buy back part of your company from a company that owns it."""
+        if percent <= 0:
+            return "The percent must be 1 or more."
+        owned = self.shareholders_of(self.original).get(holder, 0)
+        if percent > owned:
+            return f"{holder.name} only owns {owned}% of your company."
+        price = self.shares_price(self.original, percent)
+        if price > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(BuyBackShares(holder, percent, price))
+        self._rebuild()
+        return None
+
+    # ---------- Internals ----------
+
+    def _try(self, new_actions: list[Action]) -> bool:
+        """Switch to new_actions only if the result is still valid: no
+        negative money or goods. E.g. cancelling the purchase of some wood
+        that a pending building already uses would leave -wood: refused."""
+        old_actions = self.actions
+        self.actions = new_actions
+        self._rebuild()
+        if self._valid:
+            return True
+        self.actions = old_actions
+        self._rebuild()
+        return False
+
+    def _rebuild(self) -> None:
+        """Recalculate the copy's money and plots from the original company
+        plus the actions. Calculating it from scratch (instead of adding and
+        subtracting on every click) means cancelling always leaves everything
+        exactly as it was."""
+        bought, sold = self.bought, self.sold
+
+        self.company.money = (
+            self.original.money
+            - sum(p.price for p in bought)
+            + sum(p.price for p in sold)
+            # Goods: purchases are paid now; sales are paid later (when
+            # someone buys them), so they don't add money here
+            - sum(self.good_cost(a) for a in self.actions if isinstance(a, BuyGood))
+            # Shares
+            - sum(a.cost for a in self.actions if isinstance(a, InvestIn))
+            + sum(a.price for a in self.actions if isinstance(a, SellShares))
+            - sum(a.price for a in self.actions if isinstance(a, BuyBackShares))
+        )
+        self.company.plots[:] = (
+            [p for p in self.original.plots if not _contains(sold, p)] + bought
+        )
+
+        # Inventory: the original one, minus the materials of pending
+        # buildings (tools aren't spent, only needed), plus goods bought,
+        # minus goods sold
+        inventory = dict(self.original.inventory)
+        for action in self.actions:
+            if isinstance(action, BuildBuilding):
+                for good, amount in action.building_type.materials:
+                    inventory[good] = inventory.get(good, 0) - amount
+            elif isinstance(action, UpgradeBuilding):
+                for good, amount in action.building.building_type.materials:
+                    inventory[good] = inventory.get(good, 0) - amount
+            elif isinstance(action, BuyGood):
+                inventory[action.good] = inventory.get(action.good, 0) + action.amount
+            elif isinstance(action, SellGood):
+                inventory[action.good] = inventory.get(action.good, 0) - action.amount
+            elif isinstance(action, MineResource):
+                good = action.resource.resource_type.resource.good
+                inventory[good] = inventory.get(good, 0) + action.amount
+
+        self._valid = self.company.money >= 0 and all(n >= 0 for n in inventory.values())
+        # Pending buildings must still be possible: e.g. cancelling the
+        # purchase of a required tool, or of the tool that lowered the
+        # manpower, would break a building already ordered
+        manpower_used = sum(a.manpower for a in self.actions
+                            if isinstance(a, (BuildBuilding, UpgradeBuilding, MineResource)))
+        if manpower_used > self.company.manpower:
+            self._valid = False
+        # Tools used this turn must still be owned (e.g. selling or cancelling
+        # the purchase of a drill that was already used is refused)
+        used: dict = {}
+        for action in self.actions:
+            for tool, n in getattr(action, "tools_used", {}).items():
+                used[tool] = used.get(tool, 0) + n
+        if any(inventory.get(tool, 0) < n for tool, n in used.items()):
+            self._valid = False
+        self.company.inventory = {good: n for good, n in inventory.items() if n > 0}

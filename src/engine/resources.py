@@ -1,14 +1,19 @@
 from enum import Enum
 
 from engine.goods import GameGoodType
+from engine.buildings import parse_tools_cell
 
 
 class ResourceType:
     """Defines the type of resources."""
 
-    def __init__(self, name: str, good: GameGoodType) -> None:
+    def __init__(self, name: str, good: GameGoodType, manpower: int = 0, tools=None) -> None:
         self.name: str = name
         self.good: GameGoodType = good
+        self.manpower: int = manpower  # manpower to mine one unit
+        # Same format as buildings: (tool, multiplier) or (tool, REQUIRED).
+        # When mining, each tool helps (or is needed for) one unit
+        self.tools = tools or []
 
 
 from enum import Enum, auto
@@ -42,10 +47,13 @@ def load_resources() -> dict[GameResourceTypes, ResourceType]:
             ]
 
             good = GameGoodType[row["Good"].strip()]
+            name = row["Name"].strip()
 
             resources[member] = ResourceType(
-                row["Name"],
-                good
+                name,
+                good,
+                manpower=int((row.get("Manpower") or "0").strip()),
+                tools=parse_tools_cell(row.get("Tools") or "", name, "resources.csv"),
             )
 
     missing = set(GameResourceTypes) - resources.keys()

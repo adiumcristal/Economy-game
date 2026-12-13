@@ -1,0 +1,551 @@
+/* ---------- Buttons (all screens) ---------- */
+
+/* Selected button: lighten it a bit instead of inverting the label */
+Button:focus {
+    background-tint: $foreground 30%;
+}
+
+/* Primary buttons (like Play) are a bit darker when not selected,
+   so the lightening on focus is noticeable */
+Button.-primary {
+    background: $primary-darken-2;
+}
+
+/* ---------- Big ASCII titles (all screens) ---------- */
+/* Colors like $primary or $accent come from the theme in src/ui/theme.py */
+
+.big_title {
+    width: auto;
+    border: round $secondary;
+    padding: 1 4;
+    text-align: center;   /* centers shorter lines (MARKET over CONQUEROR) */
+    color: $accent;
+}
+
+/* ---------- Main menu ---------- */
+
+#main_menu {
+    align-vertical: middle;   /* center the menu vertically on the screen */
+}
+
+#tagline {
+    width: auto;
+    margin: 1 0 2 0;
+    color: $text-muted;
+    text-style: italic;
+}
+
+#main_menu_buttons {
+    width: auto;
+    height: auto;
+}
+
+#main_menu_buttons Button {
+    min-width: 16;
+    margin: 0 1;
+}
+
+/* ---------- Select game screen ---------- */
+
+#select_game_menu {
+    align: center middle;
+}
+
+/* Column that holds the buttons, as wide as them */
+#select_game_buttons {
+    width: 24;
+    height: auto;
+    margin-top: 2;
+}
+
+#select_game_menu Button {
+    width: 24;
+    margin-bottom: 1;       /* separación entre los botones */
+}
+
+/* ---------- Forms (create game, company names...) ---------- */
+/* Shared by every screen built as a card with fields:
+   .form_screen > .form_card > .form_fields + .form_buttons */
+
+/* Centers the form card in the middle of the screen */
+.form_screen {
+    align: center middle;
+}
+
+/* The card that holds the whole form. It fills the screen except for a
+   small margin; if the terminal is too small for its content, the card
+   itself scrolls. */
+.form_card {
+    width: 1fr;
+    height: 1fr;
+    margin: 1 2;
+    overflow-y: auto;
+    background: $panel;              /* a bit lighter than the fields */
+    border: round $secondary;
+    border-title-color: $accent;     /* title text on the border */
+    border-title-style: bold;
+    padding: 1 3;
+}
+
+/* Short explanation at the top of a form */
+.form_hint {
+    color: $text-muted;
+    text-style: italic;
+    margin-bottom: 1;
+}
+
+/* Two columns: 18 cells for the names, the rest for the fields */
+.form_fields {
+    grid-size: 2;
+    grid-columns: 18 1fr;
+    grid-rows: 3;                    /* each row as tall as a field */
+    grid-gutter: 1 2;                /* space between rows / columns */
+    height: auto;
+}
+
+.field_label {
+    height: 3;
+    content-align: left middle;      /* vertically centered next to its field */
+    color: $text-muted;
+}
+
+/* Fields darker than the card, so they look "sunk" into it */
+.form_fields Input,
+.form_fields SelectCurrent {
+    background: $background;
+}
+
+/* Buttons stuck to the bottom right of the card, like a dialog */
+.form_buttons {
+    dock: bottom;
+    height: auto;
+    align-horizontal: right;
+}
+
+.form_buttons Button {
+    width: 18;
+    margin-left: 1;
+}
+
+/* ---------- Turn screen ---------- */
+/* The card itself uses the shared .form_screen / .form_card styles */
+
+#turn_company {
+    color: $accent;
+    text-style: bold;
+}
+
+/* 2x2 grid of stat boxes (money, value, plots, actions...).
+   A grid gives every cell the same width and height. */
+#turn_stats {
+    grid-size: 2;                     /* 2 columns; rows are added as needed */
+    grid-rows: auto;                  /* each row as tall as its boxes */
+    grid-gutter: 1 2;                 /* space between rows / columns */
+    height: auto;
+    margin-bottom: 1;
+}
+
+.stat {
+    height: 2;                        /* label + value. Fixed: Vertical's default
+                                         (1fr) makes the grid grow far too tall */
+    background: $background;
+    border-left: tall $primary;       /* colored stripe on the left */
+    padding: 0 1;
+}
+
+/* Always one line: if a text doesn't fit it's cut with "…"
+   instead of wrapping and making its box taller */
+.stat_label,
+.stat_value {
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+.stat_label {
+    color: $text-muted;
+}
+
+.stat_value {
+    text-style: bold;
+}
+
+/* 2x2 grid of action buttons, normal button height */
+#turn_actions {
+    grid-size: 2;
+    grid-rows: 3;                    /* the normal height of a button */
+    grid-gutter: 1 2;
+    height: auto;
+}
+
+#turn_actions Button {
+    width: 100%;
+}
+
+/* ---------- Plots screen ---------- */
+
+/* Money line above the columns: grey label, gold amount (set in the code).
+   Same side padding as #plots_bar, so it lines up with "Actions left". */
+#plots_money {
+    height: auto;
+    padding: 1 2 0 2;
+    color: $text-muted;
+}
+
+/* Two columns side by side, filling the screen */
+#plots_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* Each column is a panel that scrolls on its own */
+.plots_column {
+    width: 1fr;
+    background: $panel;
+    border: round $secondary;
+    border-title-color: $accent;
+    border-title-style: bold;
+    padding: 1 2;
+    margin: 0 1;
+}
+
+.plots_empty {
+    color: $text-muted;
+    text-style: italic;
+}
+
+/* One small card per plot. height: auto is important: without it each
+   card would take an equal share of the column and it couldn't scroll. */
+.plot_card {
+    height: auto;
+    background: $background;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+/* Colored stripe on the left: green = yours, blue = for sale,
+   yellow = pending purchase or sale */
+.plot_card.owned {
+    border-left: tall $success;
+}
+
+.plot_card.for_sale {
+    border-left: tall $primary;
+}
+
+/* Bought or sold this turn, not sent to the game yet: yellow stripe */
+.plot_card.pending_buy,
+.plot_card.pending_sale {
+    border-left: tall $warning;
+}
+
+/* Building still under construction (not enough manpower yet): yellow */
+.plot_card.under_construction {
+    border-left: tall $warning;
+}
+
+/* Name on the left, price on the right */
+.plot_header {
+    height: auto;
+}
+
+.plot_name {
+    width: 1fr;
+    text-style: bold;
+}
+
+.plot_price {
+    width: auto;
+    color: $accent;
+}
+
+.plot_meta {
+    color: $text-muted;
+}
+
+/* Last row of a card: resources on the left, Buy/Sell on the right */
+.plot_footer {
+    height: auto;
+}
+
+.plot_resources {
+    width: 1fr;                       /* takes the free space, button goes right */
+    color: $text;
+}
+
+/* Small one-line Buy/Sell buttons (compact=True in the code) */
+.plot_action {
+    min-width: 10;
+    margin-left: 1;                   /* space between Build and Sell */
+    text-style: bold;
+}
+
+/* Buy: green, Sell: red, Cancel: yellow, Build: blue. Muted while not
+   selected, full color on hover or when selected with the keyboard. */
+.plot_action.buy_plot {
+    background: $success-muted;
+    color: $success;
+}
+
+.plot_action.sell_plot {
+    background: $error-muted;
+    color: $error;
+}
+
+/* Build: blue, so it isn't confused with the green Buy */
+.plot_action.build_plot {
+    background: $primary-muted;
+    color: $primary;
+}
+
+.plot_action.build_plot:hover,
+.plot_action.build_plot:focus {
+    background: $primary;
+    color: $background;
+}
+
+.plot_action.cancel_plot {
+    background: $warning-muted;
+    color: $warning;
+}
+
+.plot_action.cancel_plot:hover,
+.plot_action.cancel_plot:focus {
+    background: $warning;
+    color: $background;
+}
+
+.plot_action.buy_plot:hover,
+.plot_action.buy_plot:focus {
+    background: $success;
+    color: $background;
+}
+
+.plot_action.sell_plot:hover,
+.plot_action.sell_plot:focus {
+    background: $error;
+    color: $background;
+}
+
+/* Bottom bar: actions left on the left, Back button on the right */
+#plots_bar {
+    height: auto;
+    padding: 1 2;
+}
+
+/* width: 1fr takes the free space, pushing Back to the right.
+   (A Static in a Horizontal takes all the width by default, which is
+   what hid the Back button.) */
+#bar_status {
+    width: 1fr;
+    height: 3;                        /* same height as the button */
+    content-align: left middle;
+    color: $text-muted;
+}
+
+#plots_bar Button {
+    width: 18;
+}
+
+/* ---------- Buildings screen ---------- */
+/* Cards and columns reuse the plots screen styles (.plots_column,
+   .plot_card...): green = built, yellow = pending build, blue = available */
+
+/* Money (top) and plot info (bottom bar) reuse #plots_money and
+   #bar_status, so they sit in the same place as in the plots screen */
+
+#buildings_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* Materials / Tools / Inputs / Outputs lines of a card */
+.building_line {
+    color: $text;
+}
+
+/* Build disabled when it doesn't fit: greyed out */
+.plot_action.build_plot:disabled {
+    background: $surface;
+    color: $text-disabled;
+}
+
+/* ---------- Inventory screen ---------- */
+/* Columns and cards reuse the plots screen styles. Inside each column
+   there are tabs (TabbedContent): capital / consumer, interior / exterior */
+
+#inventory_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* The columns here hold tabs, so no inner padding at the top */
+#inventory_columns .plots_column {
+    padding: 0 1;
+}
+
+#inventory_columns TabbedContent {
+    height: 1fr;
+}
+
+/* Tab titles: gold when active */
+#inventory_columns Tabs {
+    background: $panel;
+}
+
+#inventory_columns Tab.-active {
+    color: $accent;
+    text-style: bold;
+}
+
+#inventory_columns TabPane {
+    padding: 1 0 0 0;
+    height: 1fr;
+}
+
+.tab_scroll {
+    height: 1fr;
+}
+
+/* Amount field + total + button, at the bottom of each good card */
+.trade_row {
+    height: 1;
+    margin-top: 1;
+}
+
+/* Amount slider (AmountSlider): number + track. Lighter while focused */
+.trade_amount {
+    width: 1fr;
+    height: 1;
+    background: $panel;
+}
+
+.trade_amount:focus {
+    background: $boost;
+}
+
+.trade_total {
+    width: 18;
+    text-align: right;
+    padding: 0 1;
+    color: $accent;
+}
+
+/* ---------- Buy materials dialog ---------- */
+/* A ModalScreen: the screen behind stays visible, darkened */
+
+BuyMaterialsDialog {
+    align: center middle;
+    background: $background 60%;
+}
+
+UseToolDialog {
+    align: center middle;
+    background: $background 60%;
+}
+
+/* Both dialogs (buy materials, use tool) share this box */
+.dialog_box {
+    width: 70;
+    height: auto;
+    background: $panel;
+    border: round $secondary;
+    border-title-color: $accent;
+    border-title-style: bold;
+    padding: 1 3;
+}
+
+/* The buttons follow the text (not stuck to the bottom like in forms) */
+.dialog_box .form_buttons {
+    dock: none;
+    margin-top: 1;
+}
+
+.dialog_note {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+
+/* "Buy and build" when there isn't enough money: clearly greyed out */
+.dialog_box Button:disabled {
+    background: $surface;
+    color: $text-disabled;
+}
+
+/* Lines saying where each material is bought from */
+.dialog_plan {
+    color: $text-muted;
+}
+
+/* ---------- Other companies screen ---------- */
+/* Columns and cards reuse the plots screen styles */
+
+#companies_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* The company being viewed: purple stripe */
+.plot_card.selected_company {
+    border-left: tall $secondary;
+}
+
+/* "Plots (n)" title inside the detail column */
+.detail_title {
+    margin: 1 0 1 0;
+    color: $accent;
+    text-style: bold;
+}
+
+/* ---------- Building options (active / autosell / upgrade) ---------- */
+
+/* Turned off: grey stripe */
+.plot_card.inactive {
+    border-left: tall $panel-lighten-3;
+}
+
+.building_options {
+    height: auto;
+    margin-top: 1;
+}
+
+.building_option {
+    margin-left: 0;
+    margin-right: 1;
+}
+
+/* On: blue, like Build. Off: grey */
+.building_option.option_on {
+    background: $primary-muted;
+    color: $primary;
+}
+
+.building_option.option_off {
+    background: $surface;
+    color: $text-muted;
+}
+
+.building_option:hover,
+.building_option:focus {
+    background: $primary;
+    color: $background;
+}
+
+
+/* Buttons of the dialogs: a bit of space between them */
+.dialog_box .form_buttons Button {
+    width: auto;
+    min-width: 12;
+}
+
+/* Mining rows of your plots */
+.mining_title {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+/* The status text of the bottom bars lives in a LiveSection: it takes the
+   free space, pushing Back to the right */
+.bar_section {
+    width: 1fr;
+}

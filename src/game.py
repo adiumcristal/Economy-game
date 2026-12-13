@@ -10,6 +10,8 @@ from engine.actions import *
 from engine.companies import *
 
 from engine.resources import GameResourceTypes, Resource
+from engine.buildings import Building, GameBuildingTypes, round_half_up
+from engine.market import Market
 
 import random
 
@@ -22,7 +24,7 @@ class GameConfig:
     """Defines the configuration for a game"""
 
     bot_dificulty: int = 3
-    starting_money: int = 1000000
+    starting_money: int = 300000
     total_plots: int = 30
 
 
@@ -120,6 +122,8 @@ class Game:
     def start_game(self, game_ui, player_amount: int = 2, bot_amount: int = 5, game_config: GameConfig | None = None):
         self.game_ui = game_ui
 
+        game_rng = random.Random()
+
         if game_config is None:
             game_config = GameConfig()
         self.game_config = game_config
@@ -135,11 +139,22 @@ class Game:
         self.companies:list[Company] = []
 
         for name in company_names[0].names:
-            self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=1000000, plots=None))
+            starting_plot = Plot(name=f"{name}'s fields", size=10, relief=0, resources= None, rng=game_rng)
+            # Every player starts with a Crops building on their first plot (bots too, below)
+            starting_plot.buildings.append(Building(GameBuildingTypes.CROPS.building))
+            self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=self.game_config.starting_money, plots=[starting_plot]))
         for bot in range(bot_amount):
-            self.companies.append(Company(name=f"{random.choice(self.COMPANY_NAMES)} {random.choice(self.COMPANY_SUFFIXES)}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=None))
+            new_company_name = random.choice(self.COMPANY_NAMES)
+            new_company_suffix = random.choice(self.COMPANY_SUFFIXES)
+            starting_plot = Plot(name=f"{new_company_name} fields", size=10, relief=0, resources= None, rng=game_rng)
+            # Bots also start with a Crops building on their first plot
+            starting_plot.buildings.append(Building(GameBuildingTypes.CROPS.building))
+            self.companies.append(Company(name=f"{new_company_name} {new_company_suffix}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=[starting_plot]))
 
         random.shuffle(self.companies)
+
+        # Goods markets (exterior and interior), see engine/market.py
+        self.market = Market(game_rng)
 
         self.available_plots:list[Plot] = []
 
@@ -149,7 +164,7 @@ class Game:
             new_resource_types:list[GameResourceTypes] = random.sample(list(GameResourceTypes), resources_amount)
             for i in range(resources_amount):
                 new_plot_resources.append(Resource(new_resource_types[i], random.randint(1,5)))
-            new_plot = Plot(name="", size=random.randint(4, 50), resources=new_plot_resources)
+            new_plot = Plot(name="", size=random.randint(4, 50), resources=new_plot_resources, rng=game_rng)
             self.available_plots.append(new_plot)
 
 
@@ -158,12 +173,206 @@ class Game:
         self.turn = 0
         self.total_turns = 0
 
+        # The game never ends on its own (it stops when the app closes)
         while self.playing:
             self._game_loop()
             self.total_turns += 1
             self.turn = self.total_turns % len(self.companies)
-            if self.total_turns == 20:
-                self.playing = False
 
     def _game_loop(self):
-        self.game_ui.do_task(ShowTurn())
+        company = self.companies[self.turn]
+
+        # Start of the turn: exterior prices change (not on the very first
+        # turn, so the game starts at the base prices) and whatever this
+        # company listed in its last turn and nobody bought is sold outside
+        if self.total_turns > 0:
+            self.market.update_prices()
+        self.market.sell_unsold_to_exterior(company)
+        self._continue_construction(company)
+
+        # Buildings that exist before this turn's actions: only these produce
+        # at the end of the turn (new ones start producing next turn)
+        producing = [b for plot in company.plots for b in plot.buildings]
+
+        # The UI returns the actions done during the turn (End turn)
+        actions = self.game_ui.do_task(ShowTurn())
+        self._apply_actions(company, actions or [])
+        self._produce(company, producing)
+        self._pay_dividends(company)
+
+    # Part of the profit investors get (defined in engine/companies.py)
+    DIVIDEND_RATE = DIVIDEND_RATE
+
+    def _pay_dividends(self, company: Company):
+        """End of the turn: pay the investors their part of the profit.
+        Profit = money earned (sales, dividends received...) minus money spent
+        buying goods and plots, since the last payment, never below 0. So
+        producing and selling never makes the company lose money."""
+        profit = max(0, company.income - company.spending)
+        company.income = 0
+        company.spending = 0
+        if profit == 0:
+            return
+        for holder, percent in list(company.shareholders.items()):
+            payment = min(company.money, round_half_up(profit * percent / 100 * self.DIVIDEND_RATE))
+            company.money -= payment
+            holder.money += payment
+            # Dividends are earnings of the holder: part of them goes to the
+            # holder's own investors when the holder's turn ends
+            holder.income += payment
+
+    def _remove_shares(self, company: Company, holder: Company, percent: int):
+        company.shareholders[holder] -= percent
+        if company.shareholders[holder] <= 0:
+            del company.shareholders[holder]
+
+    def _continue_construction(self, company: Company):
+        """Start of the turn: the company's manpower goes first, automatically,
+        to its buildings under construction. What's left can be used in the turn."""
+        available = company.manpower_per_turn
+        for plot in company.plots:
+            for building in plot.buildings:
+                if building.under_construction and available > 0:
+                    used = min(available, building.manpower_remaining)
+                    building.manpower_remaining -= used
+                    available -= used
+                if building.upgrading and available > 0:
+                    used = min(available, building.upgrade_remaining)
+                    building.upgrade_remaining -= used
+                    available -= used
+                    if building.upgrade_remaining == 0:
+                        building.upgrading = False
+                        building.level += 1
+        company.manpower = available
+
+    def _produce(self, company: Company, buildings: list[Building]):
+        """End of the turn: every active building uses its inputs and produces
+        its outputs (bigger with each level; the inputs don't change).
+        Missing inputs are bought (interior first, it's cheaper, then
+        exterior) if there's money; if not, the building doesn't produce.
+        With autosell, the outputs go to the interior market."""
+        for building in buildings:
+            # Skip buildings on plots the company sold this turn, still
+            # under construction, or turned off
+            if not any(building in plot.buildings for plot in company.plots):
+                continue
+            if building.under_construction or not building.active:
+                continue
+            inputs = building.building_type.inputs
+            if not self._get_inputs(company, inputs):
+                continue
+            for good, amount in inputs:
+                company.inventory[good] = company.amount_of(good) - amount
+                if company.inventory[good] <= 0:
+                    del company.inventory[good]
+            for good, amount in building.real_output:
+                if building.autosell:
+                    self.market.list_for_sale(company, good, amount)
+                else:
+                    company.inventory[good] = company.amount_of(good) + amount
+
+    def _get_inputs(self, company: Company, inputs) -> bool:
+        """Make sure the company has these inputs, buying what's missing.
+        Returns False (and buys nothing) if it can't pay for them."""
+        plan = []  # (good, amount, listing or None for the exterior, cost)
+        for good, needed in inputs:
+            missing = needed - company.amount_of(good)
+            for listing in self.market.listings:
+                if missing <= 0:
+                    break
+                if listing.good is good and listing.seller is not company:
+                    taken = min(missing, listing.amount)
+                    plan.append((good, taken, listing, taken * self.market.interior_price(good)))
+                    missing -= taken
+            if missing > 0:
+                plan.append((good, missing, None, missing * self.market.exterior_buy_price(good)))
+        total = sum(cost for *_, cost in plan)
+        if total > company.money:
+            return False
+        for good, amount, listing, cost in plan:
+            if listing is not None:
+                self.market.buy_from_listing(listing, amount)
+            company.money -= cost
+            company.spending += cost
+            company.inventory[good] = company.amount_of(good) + amount
+        return True
+
+    def _apply_actions(self, company: Company, actions: list[Action]):
+        """Apply a turn's actions to the real company and the market.
+        The UI already checked them on its copy, so they're valid here."""
+        for action in actions:
+            if isinstance(action, BuyPlot):
+                company.money -= action.plot.price
+                company.spending += action.plot.price
+                company.add_plot(action.plot)
+                self.available_plots.remove(action.plot)
+
+            elif isinstance(action, SellPlot):
+                company.money += action.plot.price
+                company.income += action.plot.price
+                company.remove_plot(company.plots.index(action.plot))
+                self.available_plots.append(action.plot)
+
+            elif isinstance(action, BuildBuilding):
+                for good, amount in action.building_type.materials:
+                    company.inventory[good] = company.amount_of(good) - amount
+                    if company.inventory[good] <= 0:
+                        del company.inventory[good]
+                # If the manpower wasn't enough, it stays under construction
+                action.plot.buildings.append(Building(action.building_type, manpower_remaining=action.remaining))
+
+            elif isinstance(action, BuyGood):
+                if action.exterior:
+                    cost = self.market.exterior_buy_price(action.good) * action.amount
+                else:
+                    cost = self.market.buy_from_listing(action.listing, action.amount)
+                company.money -= cost
+                company.spending += cost
+                company.inventory[action.good] = company.amount_of(action.good) + action.amount
+
+            elif isinstance(action, SellGood):
+                company.inventory[action.good] = company.amount_of(action.good) - action.amount
+                if company.inventory[action.good] <= 0:
+                    del company.inventory[action.good]
+                # Not paid yet: paid when someone buys it, or when it's sold
+                # to the exterior at the start of this company's next turn
+                self.market.list_for_sale(company, action.good, action.amount)
+
+            elif isinstance(action, UpgradeBuilding):
+                for good, amount in action.building.building_type.materials:
+                    company.inventory[good] = company.amount_of(good) - amount
+                    if company.inventory[good] <= 0:
+                        del company.inventory[good]
+                if action.remaining:
+                    action.building.upgrading = True
+                    action.building.upgrade_remaining = action.remaining
+                else:
+                    action.building.level += 1
+
+            elif isinstance(action, MineResource):
+                action.resource.amount -= action.amount
+                if action.resource.amount <= 0:
+                    action.plot.resources.remove(action.resource)
+                good = action.resource.resource_type.resource.good
+                company.inventory[good] = company.amount_of(good) + action.amount
+
+            elif isinstance(action, SetBuildingOptions):
+                action.building.active = action.active
+                action.building.autosell = action.autosell
+
+            elif isinstance(action, InvestIn):
+                # The money goes to the company invested in (not an earning)
+                company.money -= action.cost
+                action.target.money += action.cost
+                shares = action.target.shareholders
+                shares[company] = shares.get(company, 0) + action.percent
+
+            elif isinstance(action, SellShares):
+                action.target.money -= action.price
+                company.money += action.price
+                self._remove_shares(action.target, company, action.percent)
+
+            elif isinstance(action, BuyBackShares):
+                company.money -= action.price
+                action.holder.money += action.price
+                self._remove_shares(company, action.holder, action.percent)

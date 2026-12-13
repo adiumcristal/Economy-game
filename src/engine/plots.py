@@ -1,6 +1,8 @@
 import random
 from engine.resources import Resource
 
+from engine.buildings import Building
+
 class Plot:
     """Defines the characteristics of a plot a company can buy."""
 
@@ -105,11 +107,15 @@ class Plot:
         self.relief: int = relief
         self.resources: list[Resource] = resources if resources is not None else []
 
-        self.price: int = 500000
-        self._calculate_price()
+        self._price: int = 500000
 
-    def _calculate_price(self) -> None:
-        self.price += self.size*40000
+        self.buildings: list[Building] = []
+
+    @property
+    def price(self) -> int:
+        self._price= 500000
+        self._price += self.size*40000
         for resource in self.resources:
-            self.price += int(resource.resource_type.resource.good.good.base_price*0.8*resource.amount)
+            self._price += int(resource.resource_type.resource.good.good.base_price*0.8*resource.amount)
+        return self._price
         
