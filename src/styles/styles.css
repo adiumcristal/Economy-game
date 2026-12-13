@@ -72,10 +72,14 @@ Button.-primary {
     align: center middle;
 }
 
-/* The card that holds the whole form */
+/* The card that holds the whole form. It fills the screen except for a
+   small margin; if the terminal is too small for its content, the card
+   itself scrolls. */
 .form_card {
-    width: 64;
-    height: auto;
+    width: 1fr;
+    height: 1fr;
+    margin: 1 2;
+    overflow-y: auto;
     background: $panel;              /* a bit lighter than the fields */
     border: round $secondary;
     border-title-color: $accent;     /* title text on the border */
@@ -95,7 +99,7 @@ Button.-primary {
     grid-size: 2;
     grid-columns: 18 1fr;
     grid-rows: 3;                    /* each row as tall as a field */
-    grid-gutter: 0 2;                /* space between rows / columns */
+    grid-gutter: 1 2;                /* space between rows / columns */
     height: auto;
 }
 
@@ -111,10 +115,10 @@ Button.-primary {
     background: $background;
 }
 
-/* Buttons at the bottom right, like a dialog */
+/* Buttons stuck to the bottom right of the card, like a dialog */
 .form_buttons {
+    dock: bottom;
     height: auto;
-    margin-top: 1;
     align-horizontal: right;
 }
 
@@ -165,9 +169,10 @@ Button.-primary {
     text-style: bold;
 }
 
-/* 2x2 grid of action buttons */
+/* 2x2 grid of action buttons, normal button height */
 #turn_actions {
     grid-size: 2;
+    grid-rows: 3;                    /* the normal height of a button */
     grid-gutter: 1 2;
     height: auto;
 }
@@ -233,6 +238,11 @@ Button.-primary {
     border-left: tall $warning;
 }
 
+/* Building still under construction (not enough manpower yet): yellow */
+.plot_card.under_construction {
+    border-left: tall $warning;
+}
+
 /* Name on the left, price on the right */
 .plot_header {
     height: auto;
@@ -265,10 +275,11 @@ Button.-primary {
 /* Small one-line Buy/Sell buttons (compact=True in the code) */
 .plot_action {
     min-width: 10;
+    margin-left: 1;                   /* space between Build and Sell */
     text-style: bold;
 }
 
-/* Buy: green, Sell: red, Cancel: yellow (variant="success" / "error" / "warning"). Muted while not
+/* Buy: green, Sell: red, Cancel: yellow, Build: blue. Muted while not
    selected, full color on hover or when selected with the keyboard. */
 .plot_action.buy_plot {
     background: $success-muted;
@@ -278,6 +289,18 @@ Button.-primary {
 .plot_action.sell_plot {
     background: $error-muted;
     color: $error;
+}
+
+/* Build: blue, so it isn't confused with the green Buy */
+.plot_action.build_plot {
+    background: $primary-muted;
+    color: $primary;
+}
+
+.plot_action.build_plot:hover,
+.plot_action.build_plot:focus {
+    background: $primary;
+    color: $background;
 }
 
 .plot_action.cancel_plot {
@@ -312,7 +335,7 @@ Button.-primary {
 /* width: 1fr takes the free space, pushing Back to the right.
    (A Static in a Horizontal takes all the width by default, which is
    what hid the Back button.) */
-#plots_actions_left {
+#bar_status {
     width: 1fr;
     height: 3;                        /* same height as the button */
     content-align: left middle;
@@ -322,3 +345,183 @@ Button.-primary {
 #plots_bar Button {
     width: 18;
 }
+
+/* ---------- Buildings screen ---------- */
+/* Cards and columns reuse the plots screen styles (.plots_column,
+   .plot_card...): green = built, yellow = pending build, blue = available */
+
+/* Money (top) and plot info (bottom bar) reuse #plots_money and
+   #bar_status, so they sit in the same place as in the plots screen */
+
+#buildings_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* Materials / Tools / Inputs / Outputs lines of a card */
+.building_line {
+    color: $text;
+}
+
+/* Build disabled when it doesn't fit: greyed out */
+.plot_action.build_plot:disabled {
+    background: $surface;
+    color: $text-disabled;
+}
+
+/* ---------- Inventory screen ---------- */
+/* Columns and cards reuse the plots screen styles. Inside each column
+   there are tabs (TabbedContent): capital / consumer, interior / exterior */
+
+#inventory_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* The columns here hold tabs, so no inner padding at the top */
+#inventory_columns .plots_column {
+    padding: 0 1;
+}
+
+#inventory_columns TabbedContent {
+    height: 1fr;
+}
+
+/* Tab titles: gold when active */
+#inventory_columns Tabs {
+    background: $panel;
+}
+
+#inventory_columns Tab.-active {
+    color: $accent;
+    text-style: bold;
+}
+
+#inventory_columns TabPane {
+    padding: 1 0 0 0;
+    height: 1fr;
+}
+
+.tab_scroll {
+    height: 1fr;
+}
+
+/* Amount field + total + button, at the bottom of each good card */
+.trade_row {
+    height: 1;
+    margin-top: 1;
+}
+
+/* Amount slider (AmountSlider): number + track. Lighter while focused */
+.trade_amount {
+    width: 1fr;
+    height: 1;
+    background: $panel;
+}
+
+.trade_amount:focus {
+    background: $boost;
+}
+
+.trade_total {
+    width: 18;
+    text-align: right;
+    padding: 0 1;
+    color: $accent;
+}
+
+/* ---------- Buy materials dialog ---------- */
+/* A ModalScreen: the screen behind stays visible, darkened */
+
+BuyMaterialsDialog {
+    align: center middle;
+    background: $background 60%;
+}
+
+#materials_dialog {
+    width: 70;
+    height: auto;
+    background: $panel;
+    border: round $secondary;
+    border-title-color: $accent;
+    border-title-style: bold;
+    padding: 1 3;
+}
+
+/* The buttons follow the text (not stuck to the bottom like in forms) */
+#materials_dialog .form_buttons {
+    dock: none;
+    margin-top: 1;
+}
+
+.dialog_note {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+
+/* "Buy and build" when there isn't enough money: clearly greyed out */
+#materials_dialog Button:disabled {
+    background: $surface;
+    color: $text-disabled;
+}
+
+/* Lines saying where each material is bought from */
+.dialog_plan {
+    color: $text-muted;
+}
+
+/* ---------- Other companies screen ---------- */
+/* Columns and cards reuse the plots screen styles */
+
+#companies_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* The company being viewed: purple stripe */
+.plot_card.selected_company {
+    border-left: tall $secondary;
+}
+
+/* "Plots (n)" title inside the detail column */
+.detail_title {
+    margin: 1 0 1 0;
+    color: $accent;
+    text-style: bold;
+}
+
+/* ---------- Building options (active / autosell / upgrade) ---------- */
+
+/* Turned off: grey stripe */
+.plot_card.inactive {
+    border-left: tall $panel-lighten-3;
+}
+
+.building_options {
+    height: auto;
+    margin-top: 1;
+}
+
+.building_option {
+    margin-left: 0;
+    margin-right: 1;
+}
+
+/* On: blue, like Build. Off: grey */
+.building_option.option_on {
+    background: $primary-muted;
+    color: $primary;
+}
+
+.building_option.option_off {
+    background: $surface;
+    color: $text-muted;
+}
+
+.building_option:hover,
+.building_option:focus {
+    background: $primary;
+    color: $background;
+}
+

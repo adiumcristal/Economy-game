@@ -1,0 +1,4 @@
+Name, Materials, Tools,Manpower,Inputs,Outputs,Size
+Crops,"[(WOOD, 4), (ROCK, 4)]",,50,,"[(FOOD, 5)]",3
+Mine,"[(WOOD, 2)]","[(DRILL, 0.5)]",100,,"[(ROCK, 5)]",5
+Steel Factory,"[(WOOD, 6), (ROCK, 8)]",,300,"[(IRON, 2)]","[(STEEL, 1)]",7

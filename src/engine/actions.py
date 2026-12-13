@@ -1,4 +1,6 @@
 from engine.plots import Plot
+from engine.buildings import BuildingType
+from engine.goods import GameGoodType
 
 class Action:
     """Defines an action the UI tells the Game to execute."""
@@ -21,3 +23,81 @@ class SellPlot(Action):
 
     def __init__(self, plot:Plot):
         self.plot = plot
+
+class BuildBuilding(Action):
+    """It is used when a player builds a building on one of their plots."""
+
+    def __init__(self, plot:Plot, building_type:BuildingType, manpower:int = 0, cost:int = 0):
+        self.plot = plot
+        self.building_type = building_type
+        self.cost = cost          # total manpower it needs (with the tools owned when ordered)
+        self.manpower = manpower  # manpower spent this turn
+
+    @property
+    def remaining(self) -> int:
+        """Manpower still missing after this turn: built over the next turns."""
+        return self.cost - self.manpower
+
+class BuyGood(Action):
+    """It is used when a company buys goods, from the exterior or the interior market."""
+
+    def __init__(self, good:GameGoodType, amount:int, exterior:bool, listing=None):
+        self.good = good
+        self.amount = amount
+        self.exterior = exterior  # True: exterior market (+40%), False: interior
+        # Interior only: the sale (engine.market.Listing) it's bought from
+        self.listing = listing
+
+class SellGood(Action):
+    """It is used when a company sells goods. They go to the interior market."""
+
+    def __init__(self, good:GameGoodType, amount:int):
+        self.good = good
+        self.amount = amount
+
+class InvestIn(Action):
+    """Buy `percent` of another company. The money goes to that company."""
+
+    def __init__(self, target, percent:int, cost:int):
+        self.target = target    # the company invested in
+        self.percent = percent
+        self.cost = cost
+
+class SellShares(Action):
+    """Sell back `percent` of a company you own part of. That company pays
+    you its current value for it."""
+
+    def __init__(self, target, percent:int, price:int):
+        self.target = target
+        self.percent = percent
+        self.price = price
+
+class BuyBackShares(Action):
+    """Buy back `percent` of your own company from a company that owns it."""
+
+    def __init__(self, holder, percent:int, price:int):
+        self.holder = holder    # the company that owned part of yours
+        self.percent = percent
+        self.price = price
+
+class UpgradeBuilding(Action):
+    """Upgrade a building one level. Costs the same as building it:
+    its materials and its manpower (the rest is finished in later turns)."""
+
+    def __init__(self, building, manpower:int = 0, cost:int = 0):
+        self.building = building
+        self.cost = cost          # total manpower
+        self.manpower = manpower  # manpower spent this turn
+
+    @property
+    def remaining(self) -> int:
+        return self.cost - self.manpower
+
+class SetBuildingOptions(Action):
+    """Turn a building on/off, or its autosell on/off."""
+
+    def __init__(self, building, active:bool, autosell:bool):
+        self.building = building
+        self.active = active
+        self.autosell = autosell
+

@@ -2,10 +2,14 @@ from concurrent.futures import Future
 import threading
 
 from textual import work
-from textual.app import App
-from textual.screen import Screen
-from textual.widgets import Header, Footer, Static, Button, Select, Input
-from textual.containers import Vertical, Horizontal, VerticalScroll, Center, Grid
+from textual.app import App, ComposeResult
+from textual.screen import Screen, ModalScreen
+from textual.message import Message
+from textual.widget import Widget
+from textual.reactive import reactive
+from textual import events
+from textual.widgets import Header, Footer, Static, Button, Select, Input, TabbedContent, TabPane
+from textual.containers import Vertical, Horizontal, VerticalScroll, HorizontalScroll, Center, Grid
 
 from typing import cast
 
@@ -19,6 +23,10 @@ from ui.theme import MARKET_DARK
 from engine.actions import CompanyNames
 from engine.plots import Plot
 from engine.companies import CompanyType
+from engine.buildings import Building, BuildingType, BUILDINGS, MAX_LEVEL, GoodsList, ToolsList, REQUIRED
+from engine.actions import BuildBuilding, BuyGood, SellGood
+from engine.companies import Company
+from engine.goods import GameGoodType, GoodType
 from ui.turn_draft import TurnDraft
 
 class GameAborted(Exception):
@@ -134,9 +142,27 @@ class ChoosePlayerNames(Screen[list[str] | None]):
                 self.dismiss(None)  # no names: the game is cancelled
 
 
+def money_line(draft) -> str:
+    """Top line of the game screens: money and, in yellow, the income
+    expected at the end of the turn (autosell buildings + dividends)."""
+    return (f"Money:  [b $accent]{format_money(draft.company.money)}[/]"
+            f"      Expected income:  [b $warning]+{format_money(draft.expected_income())}[/]")
+
+
 def format_money(amount: int) -> str:
     """300000 -> "300 000 €" """
     return f"{amount:,} €".replace(",", " ")
+
+
+class GameBackground(Screen):
+    """Empty screen under all the game's screens (names, turns...). Between
+    two turns, the old turn screen closes before the game thread opens the
+    next one; without this, the screen below (the game configuration) would
+    flash for a moment. With it, only this empty background shows."""
+
+    def compose(self):
+        yield Header()
+        yield Footer()
 
 
 class TurnScreen(Screen):
@@ -168,15 +194,16 @@ class TurnScreen(Screen):
                 # 2x2 grid: every box gets exactly the same size
                 with Grid(id="turn_stats"):
                     yield from self._stat("Money:", format_money(company.money))
-                    yield from self._stat("Company value:", format_money(company.calculate_value()))
+                    yield from self._stat("Expected income:", f"[$warning]+{format_money(draft.expected_income())}[/]")
+                    yield from self._stat("Company value:", format_money(draft.company_value(draft.original)))
                     yield from self._stat("Plots:", str(len(company.plots)))
-                    yield from self._stat("Actions left:", str(draft.actions_left))
+                    yield from self._stat("Manpower left:", f"{draft.manpower_left} / {company.manpower_per_turn}")
 
                 # 2x2 grid of actions
                 with Grid(id="turn_actions"):
                     yield Button("Plots/buildings", id="plots")
                     yield Button("Inventory", id="inventory")
-                    yield Button("Invest", id="invest")
+                    yield Button("Other companies", id="companies")
                     yield Button("End turn", id="end_turn", variant="primary")
 
         yield Footer()
@@ -195,6 +222,10 @@ class TurnScreen(Screen):
         match event.button.id:
             case "plots":
                 self.app.push_screen(PlotsScreen(self.game))
+            case "inventory":
+                self.app.push_screen(InventoryScreen(self.game))
+            case "companies":
+                self.app.push_screen(CompaniesScreen(self.game))
             case "end_turn":
                 event.stop()
                 # Hand this turn's actions to the game thread, which continues
@@ -202,12 +233,12 @@ class TurnScreen(Screen):
                 self.dismiss(self.game_app.turn_draft.actions)
 
 class PlotButton(Button):
-    """A Buy/Sell/Cancel button that remembers its plot and what it does."""
+    """A Buy/Sell/Cancel/Build button that remembers its plot and what it does."""
 
     def __init__(self, label: str, plot: Plot, action: str, **kwargs):
         super().__init__(label, **kwargs)
         self.plot = plot
-        self.action_name = action  # "buy", "sell" or "cancel"
+        self.action_name = action  # "buy", "sell", "cancel" or "build"
 
 
 class PlotsScreen(Screen):
@@ -223,12 +254,13 @@ class PlotsScreen(Screen):
 
     def compose(self):
         draft = self.game_app.turn_draft
-        owned = draft.company.plots   # includes pending purchases
-        for_sale = draft.for_sale     # without pending purchases
-        sold = draft.sold             # pending sales
+        # Shown as if everything done this turn were already done: plots
+        # bought are yours, plots sold are back on sale
+        owned = draft.company.plots
+        for_sale = draft.sold + draft.for_sale
 
         yield Header()
-        yield Static(f"Money:  [b $accent]{format_money(draft.company.money)}[/]", id="plots_money")
+        yield Static(money_line(draft), id="plots_money")
 
         with Horizontal(id="plots_columns"):
             with VerticalScroll(classes="plots_column") as column:
@@ -236,26 +268,22 @@ class PlotsScreen(Screen):
                 if not owned:
                     yield Static("You don't own any plots yet.", classes="plots_empty")
                 for plot in owned:
-                    kind = "pending_buy" if draft.is_pending_buy(plot) else "owned"
-                    yield from self._show_plot(plot, kind)
+                    yield from self._show_plot(plot, "owned")
 
             with VerticalScroll(classes="plots_column") as column:
                 column.border_title = f"For sale ({len(for_sale)})"
-                # Pending sales first, so they're easy to find and cancel
-                for plot in sold:
-                    yield from self._show_plot(plot, "pending_sale")
-                if not for_sale and not sold:
+                if not for_sale:
                     yield Static("There are no plots for sale.", classes="plots_empty")
                 for plot in for_sale:
                     yield from self._show_plot(plot, "for_sale")
 
         with Horizontal(id="plots_bar"):
-            yield Static(f"Actions left:  [b $accent]{draft.actions_left}[/]", id="plots_actions_left")
+            yield Static(f"Manpower left:  [b $accent]{draft.manpower_left}[/]", id="bar_status")
             yield Button("Back", id="back")
         yield Footer()
 
     def _show_plot(self, plot:Plot, kind:str):
-        """kind: "owned", "for_sale", "pending_buy" or "pending_sale".
+        """kind: "owned" or "for_sale".
         It's also a CSS class, so each kind gets its own color."""
         with Vertical(classes=f"plot_card {kind}"):
             with Horizontal(classes="plot_header"):
@@ -263,12 +291,7 @@ class PlotsScreen(Screen):
                 label = "Value" if kind == "owned" else "Price"
                 yield Static(f"{label} {format_money(plot.price)}", classes="plot_price")
 
-            meta = f"Size {plot.size}"
-            if kind == "pending_buy":
-                meta += "  ·  [b $warning]Pending purchase[/]"
-            elif kind == "pending_sale":
-                meta += "  ·  [b $warning]Pending sale[/]"
-            yield Static(meta, classes="plot_meta")
+            yield Static(f"Size {plot.size}", classes="plot_meta")
 
             if plot.resources:
                 resources = "  ·  ".join(
@@ -282,12 +305,15 @@ class PlotsScreen(Screen):
             # button per plot. The button keeps its own plot (PlotButton).
             with Horizontal(classes="plot_footer"):
                 yield Static(resources, classes="plot_resources")
-                if kind in ("pending_buy", "pending_sale"):
-                    yield PlotButton("Cancel", plot, "cancel", classes="plot_action cancel_plot", variant="warning", compact=True)
-                elif kind == "owned":
+                if kind == "owned":
+                    yield PlotButton("Build", plot, "build", classes="plot_action build_plot", variant="primary", compact=True)
                     yield PlotButton("Sell", plot, "sell", classes="plot_action sell_plot", variant="error", compact=True)
                 else:
                     yield PlotButton("Buy", plot, "buy", classes="plot_action buy_plot", variant="success", compact=True)
+
+    async def on_screen_resume(self):
+        # Coming back from the buildings screen: show up-to-date data
+        await self.reload()
 
     async def reload(self):
         """Rebuild the whole screen with the current data, keeping the
@@ -310,11 +336,810 @@ class PlotsScreen(Screen):
                     self.notify("You don't have enough money.", severity="error")
                     return
             case "sell":
-                draft.sell(plot)
+                if not draft.sell(plot):
+                    self.notify("You must keep at least one plot.", severity="error")
+                    return
             case "cancel":
-                draft.cancel(plot)
+                if not draft.cancel(plot):
+                    self.notify("You can't cancel that: you've already spent that money.", severity="error")
+                    return
+            case "build":
+                self.app.push_screen(BuildingsScreen(self.game, plot))
+                return
 
         await self.reload()
+
+def format_goods(goods: GoodsList) -> str:
+    """[(WOOD, 4), (ROCK, 2)] -> "Wood ×4 · Rock ×2" ("—" if empty)."""
+    if not goods:
+        return "—"
+    return "  ·  ".join(f"{good.good.name} ×{amount}" for good, amount in goods)
+
+
+def format_tools(tools: ToolsList) -> str:
+    """[(DRILL, 0.5)] -> "Drill (manpower ×0.5)"; REQUIRED -> "Drill (required)"."""
+    if not tools:
+        return "—"
+    parts = []
+    for tool, multiplier in tools:
+        effect = "required" if multiplier == REQUIRED else f"manpower ×{multiplier:g}"
+        parts.append(f"{tool.good.name} ({effect})")
+    return "  ·  ".join(parts)
+
+
+def format_manpower(building_type: BuildingType) -> str:
+    """Manpower needed, and with each tool: "100  ·  50 with Drill".
+    Required tools don't change the manpower, so they aren't listed here."""
+    text = f"[b]{building_type.manpower}[/]"
+    for tool, multiplier in building_type.tools:
+        if multiplier != REQUIRED:
+            text += f"  ·  {building_type.manpower_with(tool)} with {tool.good.name}"
+    return text
+
+
+def format_materials(materials: GoodsList, company) -> str:
+    """Materials with what the company has, green if enough, red if not:
+    "Wood ×4 (have 6) · Rock ×4 (have 1)"."""
+    if not materials:
+        return "—"
+    parts = []
+    for good, needed in materials:
+        have = company.amount_of(good)
+        color = "$success" if have >= needed else "$error"
+        parts.append(f"{good.good.name} ×{needed} [{color}](have {have})[/]")
+    return "  ·  ".join(parts)
+
+
+class BuildingButton(Button):
+    """Build/Cancel button of the buildings screen. Remembers what to build
+    (building_type) or which pending build to cancel (pending)."""
+
+    def __init__(self, label: str, *, building_type: BuildingType | None = None,
+                 pending: BuildBuilding | None = None, **kwargs):
+        super().__init__(label, **kwargs)
+        self.building_type = building_type
+        self.pending = pending
+
+
+class BuyMaterialsDialog(ModalScreen[bool]):
+    """Asks whether to buy the missing materials to build something.
+    Dismisses with True (buy and build) or False (cancel)."""
+
+    def __init__(self, building_name: str, missing: str, cost: int, money: int,
+                 plan_lines: list[str] | None = None, verb: str = "Build"):
+        super().__init__()
+        self.verb = verb  # "Build" or "Upgrade"
+        self.plan_lines = plan_lines or []
+        self.building_name = building_name
+        self.missing = missing
+        self.cost = cost
+        self.money = money
+
+    def compose(self):
+        affordable = self.cost <= self.money
+        with Vertical(id="materials_dialog") as box:
+            box.border_title = f"{self.verb} {self.building_name}"
+            yield Static("You don't have all the materials.", classes="form_hint")
+            yield Static(f"Missing:  [b]{self.missing}[/]")
+            yield Static(f"Buying them costs  [b $accent]{format_money(self.cost)}[/]")
+            # Where each part comes from (interior first: it's cheaper)
+            for line in self.plan_lines:
+                yield Static(f"  {line}", classes="dialog_plan")
+            if affordable:
+                yield Static(f"You have {format_money(self.money)}.", classes="dialog_note")
+            else:
+                yield Static(
+                    f"[$error]You don't have enough money: you have {format_money(self.money)}, "
+                    f"{format_money(self.cost - self.money)} short.[/]",
+                    classes="dialog_note",
+                )
+            with Horizontal(classes="form_buttons"):
+                yield Button("Cancel", id="dialog_cancel")
+                yield Button(f"Buy and {self.verb.lower()}", id="dialog_buy", variant="primary", disabled=not affordable)
+
+    def on_button_pressed(self, event: Button.Pressed):
+        event.stop()
+        self.dismiss(event.button.id == "dialog_buy")
+
+
+class BuildingOptionButton(Button):
+    """Buttons of a built building: active, autosell, upgrade, cancel upgrade."""
+
+    def __init__(self, building: Building, option: str, label: str, on: bool):
+        style = "option_on" if on else "option_off"
+        super().__init__(label, classes=f"plot_action building_option {style}", compact=True)
+        self.building = building
+        self.option = option
+
+
+class BuildingsScreen(Screen):
+    """Buildings of one plot (left) and the buildings that can be built (right)."""
+
+    def __init__(self, game:Game, plot:Plot):
+        super().__init__()
+        self.game = game
+        self.plot = plot
+
+    @property
+    def game_app(self) -> "MarketConqueror":
+        return cast("MarketConqueror", self.app)
+
+    def compose(self):
+        draft = self.game_app.turn_draft
+        plot = self.plot
+        pending = draft.pending_builds(plot)
+        used = draft.used_space(plot)
+
+        yield Header()
+        # Same widget and id as in the plots screen, so the money stays in
+        # exactly the same place when switching between the two screens
+        yield Static(money_line(draft), id="plots_money")
+
+        with Horizontal(id="buildings_columns"):
+            with VerticalScroll(classes="plots_column") as column:
+                column.border_title = f"Buildings on this plot ({len(plot.buildings) + len(pending)})"
+                if not plot.buildings and not pending:
+                    yield Static("Nothing built here yet.", classes="plots_empty")
+                for building in plot.buildings:
+                    yield from self._show_built(building)
+                for action in pending:
+                    yield from self._show_pending(action)
+
+            with VerticalScroll(classes="plots_column") as column:
+                # Only one building of each type per plot: hide the types
+                # that are already here (built or pending)
+                available = [t for t in BUILDINGS.values() if draft.can_build_type(plot, t)]
+                column.border_title = f"Available to build ({len(available)})"
+                if not available:
+                    yield Static("Every type of building is already on this plot.", classes="plots_empty")
+                free = plot.size - used
+                for building_type in available:
+                    yield from self._show_catalog(building_type, fits=building_type.size <= free)
+
+        with Horizontal(id="plots_bar"):
+            # Bottom left, where the plots screen shows the manpower left
+            yield Static(
+                f"[b $accent]{plot.name}[/]  ·  Space used:  [b $accent]{used} / {plot.size}[/]"
+                f"  ·  Manpower left:  [b $accent]{draft.manpower_left}[/]",
+                id="bar_status",
+            )
+            yield Button("Back", id="back")
+        yield Footer()
+
+    # ---------- Cards (they reuse the plot card styles) ----------
+
+    def _card_header(self, title: str, right: str):
+        with Horizontal(classes="plot_header"):
+            yield Static(title, classes="plot_name")
+            yield Static(right, classes="plot_price")
+
+    def _show_built(self, building: Building):
+        draft = self.game_app.turn_draft
+        active, autosell = draft.options_of(building)
+        upgrade = draft.pending_upgrade(building)
+        # An upgrade done this turn with enough manpower shows the new level
+        level = building.level + (1 if upgrade and not upgrade.remaining else 0)
+        upgrading_left = upgrade.remaining if upgrade else building.upgrade_remaining
+
+        if building.under_construction or upgrading_left:
+            kind = "under_construction"
+        elif not active:
+            kind = "inactive"
+        else:
+            kind = "owned"
+        with Vertical(classes=f"plot_card {kind}"):
+            yield from self._card_header(building.building_type.name, f"Level {level} / {MAX_LEVEL}")
+            meta = f"Size {building.building_type.size}"
+            if building.under_construction:
+                meta += (f"  ·  [b $warning]Under construction: {building.manpower_remaining} manpower left[/]"
+                         f" (taken automatically each turn)")
+            elif upgrading_left:
+                meta += f"  ·  [b $warning]Upgrading to level {level + 1}: {upgrading_left} manpower left[/]"
+            elif not active:
+                meta += "  ·  [b $text-muted]Inactive[/]"
+            yield Static(meta, classes="plot_meta")
+            yield Static(f"Inputs:   {format_goods(building.building_type.inputs)}", classes="building_line")
+            yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level))}"
+                         f"{'  (autosell)' if autosell else ''}", classes="building_line")
+            if building.under_construction:
+                return
+            with Horizontal(classes="building_options"):
+                yield BuildingOptionButton(building, "active", "Active" if active else "Inactive", on=active)
+                yield BuildingOptionButton(building, "autosell", f"Autosell {'on' if autosell else 'off'}", on=autosell)
+                if upgrade:
+                    yield BuildingOptionButton(building, "cancel_upgrade", "Cancel upgrade", on=False)
+                elif building.can_upgrade:
+                    yield BuildingOptionButton(building, "upgrade", "Upgrade", on=True)
+
+    def _show_pending(self, action: BuildBuilding):
+        building_type = action.building_type
+        # Built this turn: shown like any other building (it can still be
+        # cancelled, to undo a mistake)
+        kind = "under_construction" if action.remaining else "owned"
+        with Vertical(classes=f"plot_card {kind}"):
+            yield from self._card_header(building_type.name, "Level 1")
+            meta = f"Size {building_type.size}"
+            if action.remaining:
+                meta += (f"  ·  [b $warning]Under construction: {action.remaining} manpower left[/]"
+                         f" (taken automatically each turn)")
+            yield Static(meta, classes="plot_meta")
+            yield Static(f"Manpower: [b]{action.manpower}[/] of {action.cost} this turn", classes="building_line")
+            yield Static(f"Inputs:   {format_goods(building_type.inputs)}", classes="building_line")
+            yield Static(f"Outputs:  {format_goods(building_type.outputs)}", classes="building_line")
+            with Horizontal(classes="plot_footer"):
+                yield Static("", classes="plot_resources")
+                yield BuildingButton("Cancel", pending=action, classes="plot_action cancel_plot", compact=True)
+
+    def _show_catalog(self, building_type: BuildingType, fits: bool):
+        with Vertical(classes="plot_card for_sale"):
+            yield from self._card_header(building_type.name, f"Size {building_type.size}")
+            yield Static(f"Manpower:   {format_manpower(building_type)}", classes="building_line")
+            cost = self.game_app.turn_draft.manpower_cost(building_type)
+            if cost is None:
+                yours = "[$error]missing a required tool[/]"
+            else:
+                left = self.game_app.turn_draft.manpower_left
+                if cost <= left:
+                    yours = f"[$success]{cost} with your tools[/] (you have {left} left)"
+                else:
+                    # Not a problem: the rest is built over the next turns
+                    yours = f"[$warning]{cost} with your tools[/] ({left} left: several turns)"
+            yield Static(f"            {yours}", classes="building_line")
+            yield Static(f"Materials:  {format_materials(building_type.materials, self.game_app.turn_draft.company)}", classes="building_line")
+            yield Static(f"Tools:      {format_tools(building_type.tools)}", classes="building_line")
+            yield Static(f"Inputs:     {format_goods(building_type.inputs)}", classes="building_line")
+            yield Static(f"Outputs:    {format_goods(building_type.outputs)}", classes="building_line")
+            with Horizontal(classes="plot_footer"):
+                problem = self.game_app.turn_draft.build_problem(self.plot, building_type)
+                hint = f"[$error]{problem}[/]" if problem else ""
+                yield Static(hint, classes="plot_resources")
+                yield BuildingButton("Build", building_type=building_type, disabled=not fits,
+                                     classes="plot_action build_plot", compact=True)
+
+    # ---------- Actions ----------
+
+    async def reload(self):
+        scrolls = [column.scroll_y for column in self.query(".plots_column")]
+        await self.recompose()
+        for column, y in zip(self.query(".plots_column"), scrolls):
+            column.scroll_to(y=y, animate=False)
+
+    def _ask_to_buy_materials(self, building_type: BuildingType, missing: GoodsList,
+                              upgrade: Building | None = None):
+        draft = self.game_app.turn_draft
+        market = draft.goods_market
+        plan_lines = []
+        for good, amount, listing in draft.materials_purchase_plan(building_type):
+            if listing:
+                unit = market.interior_price(good)
+                plan_lines.append(f"{good.good.name} ×{amount} from {listing.seller.name} "
+                                  f"(interior)  {format_money(unit * amount)}")
+            else:
+                unit = market.exterior_buy_price(good)
+                plan_lines.append(f"{good.good.name} ×{amount} from the exterior (+40%)  "
+                                  f"{format_money(unit * amount)}")
+        verb = "Upgrade" if upgrade else "Build"
+        dialog = BuyMaterialsDialog(
+            building_type.name, format_goods(missing),
+            draft.missing_materials_cost(building_type), draft.company.money, plan_lines, verb,
+        )
+
+        def answered(buy: bool | None):
+            if not buy:
+                return
+            if upgrade:
+                error = draft.buy_materials_and_upgrade(upgrade)
+            else:
+                error = draft.buy_materials_and_build(self.plot, building_type)
+            if error:
+                self.notify(error, title=f"Can't {verb.lower()} {building_type.name}", severity="error")
+            # Rebuild after the dialog is gone (later, not inside this callback)
+            self.call_later(self.reload)
+
+        self.app.push_screen(dialog, answered)
+
+    async def _building_option(self, button: "BuildingOptionButton"):
+        draft = self.game_app.turn_draft
+        building = button.building
+        active, autosell = draft.options_of(building)
+        if button.option == "active":
+            draft.set_options(building, not active, autosell)
+        elif button.option == "autosell":
+            draft.set_options(building, active, not autosell)
+        elif button.option == "cancel_upgrade":
+            draft.cancel_upgrade(building)
+        elif button.option == "upgrade":
+            problem = draft.upgrade_problem(building)
+            if problem and problem.startswith("Not enough materials"):
+                self._ask_to_buy_materials(building.building_type,
+                                           draft.missing_materials(building.building_type), upgrade=building)
+                return
+            error = draft.upgrade(building)
+            if error:
+                self.notify(error, title=f"Can't upgrade {building.building_type.name}", severity="error")
+                return
+        await self.reload()
+
+    async def on_button_pressed(self, event: Button.Pressed):
+        if isinstance(event.button, BuildingOptionButton):
+            event.stop()
+            await self._building_option(event.button)
+            return
+        if not isinstance(event.button, BuildingButton):
+            return
+        event.stop()
+        draft = self.game_app.turn_draft
+        if event.button.pending is not None:
+            draft.cancel_build(event.button.pending)
+        elif event.button.building_type is not None:
+            building_type = event.button.building_type
+            missing = draft.missing_materials(building_type)
+            problem = draft.build_problem(self.plot, building_type)
+            if missing and problem and problem.startswith("Not enough materials"):
+                # Only materials are missing: offer to buy them
+                self._ask_to_buy_materials(building_type, missing)
+                return
+            if problem:
+                self.notify(problem, title=f"Can't build {building_type.name}", severity="error")
+                return
+            draft.build(self.plot, building_type)
+        await self.reload()
+
+
+# Separator for the detail lines of the inventory cards
+SEP = "  ·  "
+
+
+def format_trend(change: float) -> str:
+    """Last price change with an arrow: green ▲ up, red ▼ down."""
+    if change > 0:
+        return f"[$success]▲ {change:.1f}%[/]"
+    if change < 0:
+        return f"[$error]▼ {abs(change):.1f}%[/]"
+    return "[$text-muted]– 0.0%[/]"
+
+
+class AmountSlider(Widget, can_focus=True):
+    """A slider to choose an amount between 1 and `maximum` (Textual has no
+    slider widget, so this is a small one). Mouse: click or drag.
+    Keyboard: ← → move by 1, Home / End go to the ends, Enter confirms."""
+
+    BINDINGS = [
+        ("left", "move(-1)", "Less"),
+        ("right", "move(1)", "More"),
+        ("home", "to_min", "Min"),
+        ("end", "to_max", "Max"),
+        ("enter", "confirm", "Confirm"),
+    ]
+
+    # No text selection: otherwise dragging the slider also highlights it
+    # as if you were selecting text to copy
+    ALLOW_SELECT = False
+
+    value: reactive[int] = reactive(1)
+
+    class Changed(Message):
+        def __init__(self, slider: "AmountSlider"):
+            super().__init__()
+            self.slider = slider
+
+    class Confirmed(Message):
+        pass
+
+    def __init__(self, maximum: int, **kwargs):
+        super().__init__(**kwargs)
+        self.maximum = max(1, maximum)
+
+    def render(self) -> str:
+        # "  3 ━━━━━━●──────────"  (the number, then the track)
+        number = f"{self.value:>4} "
+        track = max(3, self.size.width - len(number))
+        filled = round((self.value - 1) / max(1, self.maximum - 1) * (track - 1))
+        return f"[b]{number}[/][$accent]{'━' * filled}●[/][$text-muted]{'─' * (track - 1 - filled)}[/]"
+
+    def watch_value(self) -> None:
+        self.post_message(self.Changed(self))
+
+    def _set_from_x(self, x: int) -> None:
+        track_start = 5
+        track = max(3, self.size.width - track_start)
+        position = min(max(x - track_start, 0), track - 1)
+        self.value = 1 + round(position / max(1, track - 1) * (self.maximum - 1))
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self.focus()
+        self.capture_mouse()
+        self._set_from_x(event.x)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self.app.mouse_captured is self:
+            self._set_from_x(event.x)
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        self.release_mouse()
+
+    def action_move(self, step: int) -> None:
+        self.value = min(self.maximum, max(1, self.value + step))
+
+    def action_to_min(self) -> None:
+        self.value = 1
+
+    def action_to_max(self) -> None:
+        self.value = self.maximum
+
+    def action_confirm(self) -> None:
+        self.post_message(self.Confirmed())
+
+
+class TradeRow(Horizontal):
+    """Amount slider + live total + Buy/Sell button, for one good.
+    mode: "sell", "buy_exterior", "buy_interior" or "buy_back" (your own
+    sale of this turn: free, it cancels the sale)."
+
+    It doesn't do the trade itself: it sends a Requested message to the
+    screen. The screen rebuilds itself after a trade, which removes this
+    row; if the row were the one waiting for that rebuild, it would wait
+    for its own removal forever (the app would freeze)."""
+
+    class Requested(Message):
+        def __init__(self, row: "TradeRow"):
+            super().__init__()
+            self.row = row
+
+    def __init__(self, good: GameGoodType | None, mode: str, unit_price: int, maximum: int,
+                 listing=None, order=None, total_fn=None, label: str | None = None):
+        super().__init__(classes="trade_row")
+        # Optional: exact total for an amount (instead of amount × unit_price)
+        self.total_fn = total_fn
+        self.label = label
+        self.maximum = maximum  # the slider goes from 1 to this
+        self.good = good
+        self.mode = mode
+        self.unit_price = unit_price
+        self.listing = listing  # buy_interior: the listing it buys from
+        self.order = order      # buy_back: your own sale of this turn
+
+    def compose(self):
+        yield AmountSlider(self.maximum, classes="trade_amount")
+        yield Static(self._total_text(), classes="trade_total")
+        selling = self.mode in ("sell", "sell_shares")
+        label = self.label or ("Sell" if selling else "Buy")
+        style = "sell_plot" if selling else "buy_plot"
+        yield Button(label, classes=f"plot_action {style}", compact=True)
+
+    @property
+    def amount(self) -> int:
+        """Chosen amount (1 by default, so you can just press the button)."""
+        try:
+            return self.query_one(AmountSlider).value
+        except Exception:
+            return 1
+
+    def _total_text(self) -> str:
+        if self.total_fn is not None:
+            return f"= {format_money(self.total_fn(self.amount))}"
+        return f"= {format_money(self.amount * self.unit_price)}"
+
+    def on_amount_slider_changed(self, event: AmountSlider.Changed):
+        # Show the total before confirming
+        event.stop()
+        self.query_one(".trade_total", Static).update(self._total_text())
+
+    def on_amount_slider_confirmed(self, event: AmountSlider.Confirmed):
+        # Enter on the slider = pressing the button
+        event.stop()
+        self.post_message(self.Requested(self))
+
+    def on_button_pressed(self, event: Button.Pressed):
+        event.stop()
+        self.post_message(self.Requested(self))
+
+
+class InventoryScreen(Screen):
+    """Left: your goods (capital / consumer tabs). Right: buy goods
+    (interior / exterior market tabs)."""
+
+    def __init__(self, game: Game):
+        super().__init__()
+        self.game = game
+        # Tabs to show when the screen is rebuilt (so they don't jump back)
+        self._own_tab = "tab_capital"
+        self._buy_tab = "tab_interior"
+
+    @property
+    def game_app(self) -> "MarketConqueror":
+        return cast("MarketConqueror", self.app)
+
+    def compose(self):
+        draft = self.game_app.turn_draft
+        yield Header()
+        yield Static(money_line(draft), id="plots_money")
+
+        with Horizontal(id="inventory_columns"):
+            with Vertical(classes="plots_column") as column:
+                column.border_title = "Your goods"
+                with TabbedContent(id="own_tabs", initial=self._own_tab):
+                    with TabPane("Capital goods", id="tab_capital"):
+                        with VerticalScroll(classes="tab_scroll"):
+                            yield from self._own_goods(GoodType.CAPITAL)
+                    with TabPane("Consumer goods", id="tab_consumer"):
+                        with VerticalScroll(classes="tab_scroll"):
+                            yield from self._own_goods(GoodType.CONSUMER)
+
+            with Vertical(classes="plots_column") as column:
+                column.border_title = "Buy"
+                with TabbedContent(id="buy_tabs", initial=self._buy_tab):
+                    with TabPane("Interior", id="tab_interior"):
+                        with VerticalScroll(classes="tab_scroll"):
+                            yield from self._interior_market()
+                    with TabPane("Exterior  (+40%)", id="tab_exterior"):
+                        with VerticalScroll(classes="tab_scroll"):
+                            yield from self._exterior_market()
+
+        with Horizontal(id="plots_bar"):
+            yield Static(f"Manpower left:  [b $accent]{draft.manpower_left}[/]", id="bar_status")
+            yield Button("Back", id="back")
+        yield Footer()
+
+    # ---------- Left: your goods ----------
+
+    def _own_goods(self, good_type: GoodType):
+        draft = self.game_app.turn_draft
+        market = draft.goods_market
+
+        owned = [(g, n) for g, n in draft.company.inventory.items() if g.good.good_type is good_type]
+        if not owned:
+            yield Static("You don't have any of these goods.", classes="plots_empty")
+        for good, amount in owned:
+            with Vertical(classes="plot_card owned"):
+                with Horizontal(classes="plot_header"):
+                    yield Static(f"{good.good.name}  [b]×{amount}[/]", classes="plot_name")
+                    yield Static(f"{format_money(market.price(good))} / unit", classes="plot_price")
+                yield Static(f"Trend {format_trend(market.last_change[good])}{SEP}Sold in the interior market", classes="plot_meta")
+                yield TradeRow(good, "sell", market.price(good), maximum=amount)
+
+    # ---------- Right: markets ----------
+
+    def _interior_market(self):
+        draft = self.game_app.turn_draft
+        market = draft.goods_market
+
+        # What you put on sale this turn, like any other sale. Buying it
+        # back cancels (that part of) the sale for free
+        for sale in draft.pending_sales():
+            with Vertical(classes="plot_card for_sale"):
+                with Horizontal(classes="plot_header"):
+                    yield Static(f"{sale.good.good.name}  [b]×{sale.amount}[/]", classes="plot_name")
+                    yield Static(f"{format_money(market.price(sale.good))} / unit", classes="plot_price")
+                yield Static(f"Sold by [b]you[/]{SEP}buying it back is free", classes="plot_meta")
+                yield TradeRow(sale.good, "buy_back", 0, maximum=sale.amount, order=sale)
+
+        # Every sale separately, with who sells it
+        listings = [l for l in draft.others_listings() if draft.listing_available(l) > 0]
+        if not listings:
+            yield Static("Nothing on sale. Goods appear here when a company sells them.", classes="plots_empty")
+        for listing in listings:
+            good = listing.good
+            with Vertical(classes="plot_card for_sale"):
+                with Horizontal(classes="plot_header"):
+                    yield Static(f"{good.good.name}  [b]×{draft.listing_available(listing)}[/]", classes="plot_name")
+                    yield Static(f"{format_money(market.interior_price(good))} / unit", classes="plot_price")
+                yield Static(
+                    f"Sold by [b]{listing.seller.name}[/]{SEP}Trend {format_trend(market.last_change[good])}"
+                    f"{SEP}You have {draft.company.amount_of(good)}",
+                    classes="plot_meta",
+                )
+                yield TradeRow(good, "buy_interior", market.interior_price(good),
+                               maximum=draft.listing_available(listing), listing=listing)
+
+    def _exterior_market(self):
+        draft = self.game_app.turn_draft
+        market = draft.goods_market
+        for good in GameGoodType:
+            with Vertical(classes="plot_card for_sale"):
+                with Horizontal(classes="plot_header"):
+                    yield Static(good.good.name, classes="plot_name")
+                    yield Static(f"{format_money(market.exterior_buy_price(good))} / unit", classes="plot_price")
+                yield Static(
+                    f"Trend {format_trend(market.last_change[good])}{SEP}"
+                    f"{format_money(market.price(good))} + 40%{SEP}You have {draft.company.amount_of(good)}",
+                    classes="plot_meta",
+                )
+                # Max: as many as your money can pay
+                yield TradeRow(good, "buy_exterior", market.exterior_buy_price(good),
+                               maximum=draft.company.money // market.exterior_buy_price(good))
+
+    # ---------- Actions ----------
+
+    async def reload(self):
+        """Rebuild with the current data, keeping the open tabs and scroll."""
+        self._own_tab = self.query_one("#own_tabs", TabbedContent).active
+        self._buy_tab = self.query_one("#buy_tabs", TabbedContent).active
+        scrolls = [s.scroll_y for s in self.query(".tab_scroll")]
+        await self.recompose()
+        for scroll, y in zip(self.query(".tab_scroll"), scrolls):
+            scroll.scroll_to(y=y, animate=False)
+
+    async def on_trade_row_requested(self, message: TradeRow.Requested):
+        await self.trade(message.row)
+
+    async def trade(self, row: TradeRow):
+        draft = self.game_app.turn_draft
+        if row.mode == "sell":
+            error = draft.sell_good(row.good, row.amount)
+        elif row.mode == "buy_back":
+            error = draft.buy_back(row.order, row.amount)
+        else:
+            error = draft.buy_good(row.good, row.amount, exterior=row.mode == "buy_exterior", listing=row.listing)
+        if error:
+            self.notify(error, severity="error")
+            return
+        await self.reload()
+
+
+class ViewCompanyButton(Button):
+    """"View" button of a company in the list."""
+
+    def __init__(self, company: Company):
+        super().__init__("View", classes="plot_action build_plot", compact=True)
+        self.company = company
+
+
+class CompaniesScreen(Screen):
+    """Left: your company (who owns part of it) and the list of the other
+    companies. Right: the selected company: its shares (invest / sell) and
+    its plots. Other companies' inventories aren't shown."""
+
+    def __init__(self, game: Game):
+        super().__init__()
+        self.game = game
+        self.selected: Company | None = None
+
+    @property
+    def game_app(self) -> "MarketConqueror":
+        return cast("MarketConqueror", self.app)
+
+    def compose(self):
+        draft = self.game_app.turn_draft
+        yield Header()
+        yield Static(money_line(draft), id="plots_money")
+
+        with Horizontal(id="companies_columns"):
+            with VerticalScroll(classes="plots_column") as column:
+                column.border_title = "Companies"
+                yield from self._your_company()
+                for company in self.game.companies:
+                    if company is not draft.original:
+                        yield from self._company_row(company)
+
+            with VerticalScroll(classes="plots_column", id="company_detail") as column:
+                if self.selected is None:
+                    column.border_title = "Company"
+                    yield Static("Press View on a company to see it.", classes="plots_empty")
+                else:
+                    column.border_title = self.selected.name
+                    yield from self._detail(self.selected)
+
+        with Horizontal(id="plots_bar"):
+            yield Static(
+                f"Investors get {int(self.game.DIVIDEND_RATE * 100)}% of the profit for each 100% they own",
+                id="bar_status",
+            )
+            yield Button("Back", id="back")
+        yield Footer()
+
+    # ---------- Left ----------
+
+    def _your_company(self):
+        draft = self.game_app.turn_draft
+        me = draft.original
+        holders = draft.shareholders_of(me)
+        with Vertical(classes="plot_card owned"):
+            with Horizontal(classes="plot_header"):
+                yield Static(f"{me.name} (you)", classes="plot_name")
+                yield Static(f"Value {format_money(draft.company_value(me))}", classes="plot_price")
+            if not holders:
+                yield Static("Nobody owns part of your company.", classes="plot_meta")
+            for holder, percent in holders.items():
+                yield Static(f"[b]{holder.name}[/] owns [b]{percent}%[/] of it", classes="plot_meta")
+                # Buy it back, by percent, at your current value
+                yield TradeRow(None, "buy_back_shares", 0, maximum=percent, order=holder,
+                               total_fn=lambda p: draft.shares_price(me, p), label="Buy back")
+
+    def _company_row(self, company: Company):
+        draft = self.game_app.turn_draft
+        kind = "Player" if company.type == CompanyType.PLAYER else "Bot"
+        selected = " selected_company" if company is self.selected else ""
+        with Vertical(classes=f"plot_card for_sale{selected}"):
+            with Horizontal(classes="plot_header"):
+                yield Static(company.name, classes="plot_name")
+                yield Static(f"Value {format_money(draft.company_value(company))}", classes="plot_price")
+            with Horizontal(classes="plot_footer"):
+                mine = draft.my_share_of(company)
+                yours = f"You own [b $accent]{mine}%[/]" if mine else "You don't own any of it"
+                yield Static(f"{kind}  ·  {len(company.plots)} plots  ·  {yours}", classes="plot_resources")
+                yield ViewCompanyButton(company)
+
+    # ---------- Right ----------
+
+    def _detail(self, company: Company):
+        draft = self.game_app.turn_draft
+        me = draft.original
+        holders = draft.shareholders_of(company)
+        mine = holders.get(me, 0)
+
+        # Shares
+        with Vertical(classes="plot_card for_sale"):
+            with Horizontal(classes="plot_header"):
+                yield Static("Shares", classes="plot_name")
+                yield Static(f"Value {format_money(draft.company_value(company))}", classes="plot_price")
+            owners = ", ".join(f"{h.name} {p}%" for h, p in holders.items()) or "nobody"
+            yield Static(f"Owned by: {owners}  ·  free: {draft.max_invest(company)}%", classes="plot_meta")
+
+            if draft.shareholders_of(me).get(company, 0) > 0:
+                yield Static(
+                    f"[$warning]{company.name} owns part of your company: you can't invest in it. "
+                    f"Buy that part back on the left.[/]",
+                    classes="building_line",
+                )
+            elif draft.max_invest(company) > 0:
+                yield Static("Invest (you get a part of its profit):", classes="building_line")
+                yield TradeRow(None, "invest", 0, maximum=draft.max_invest(company), order=company,
+                               total_fn=lambda p: draft.shares_price(company, p), label="Invest")
+            if mine:
+                yield Static(f"You own [b $accent]{mine}%[/]. Sell it back to {company.name}:", classes="building_line")
+                yield TradeRow(None, "sell_shares", 0, maximum=mine, order=company,
+                               total_fn=lambda p: draft.shares_price(company, p), label="Sell")
+
+        # Plots (with their buildings; no inventory)
+        yield Static(f"Plots ({len(company.plots)})", classes="detail_title")
+        for plot in company.plots:
+            with Vertical(classes="plot_card owned"):
+                with Horizontal(classes="plot_header"):
+                    yield Static(plot.name, classes="plot_name")
+                    yield Static(f"Value {format_money(plot.price)}", classes="plot_price")
+                yield Static(f"Size {plot.size}", classes="plot_meta")
+                if plot.resources:
+                    resources = "  ·  ".join(f"{r.resource_type.resource.name} ×{r.amount}" for r in plot.resources)
+                else:
+                    resources = "No resources"
+                yield Static(f"Resources:  {resources}", classes="building_line")
+                buildings = []
+                for b in plot.buildings:
+                    text = f"{b.building_type.name} (level {b.level})"
+                    if b.under_construction:
+                        text += " [$warning]under construction[/]"
+                    buildings.append(text)
+                yield Static(f"Buildings:  {'  ·  '.join(buildings) or '—'}", classes="building_line")
+
+    # ---------- Actions ----------
+
+    async def reload(self):
+        scrolls = [c.scroll_y for c in self.query(".plots_column")]
+        await self.recompose()
+        for column, y in zip(self.query(".plots_column"), scrolls):
+            column.scroll_to(y=y, animate=False)
+
+    async def on_button_pressed(self, event: Button.Pressed):
+        if isinstance(event.button, ViewCompanyButton):
+            event.stop()
+            self.selected = event.button.company
+            await self.reload()
+
+    async def on_trade_row_requested(self, message: TradeRow.Requested):
+        draft = self.game_app.turn_draft
+        row = message.row
+        if row.mode == "invest":
+            error = draft.invest(row.order, row.amount)
+        elif row.mode == "sell_shares":
+            error = draft.sell_shares(row.order, row.amount)
+        else:
+            error = draft.buy_back(row.order, row.amount)
+        if error:
+            self.notify(error, severity="error")
+            return
+        await self.reload()
+
 
 class MarketConqueror(App):
     # Path relative to this file (src/ui/textual_ui.py)
@@ -403,10 +1228,22 @@ class MarketConqueror(App):
     def _run_game(self, players: int, bots: int, config: GameConfig):
         # Runs in a separate thread, so the Game can block waiting for the UI
         # without freezing Textual's event loop.
+        # Background under every game screen (see GameBackground)
+        self.call_from_thread(self.push_screen, GameBackground())
         try:
             self.game.start_game(self, players, bots, config)
         except GameAborted:
-            pass  # app closing or player went back: just let the thread end
+            # App closing or player went back: let the thread end. If the
+            # player went back, remove the background to show the config again
+            if not self._shutting_down.is_set():
+                try:
+                    self.call_from_thread(self._remove_game_background)
+                except RuntimeError:
+                    pass  # the app stopped in the meantime
+
+    def _remove_game_background(self):
+        if isinstance(self.screen, GameBackground):
+            self.pop_screen()
 
     def on_unmount(self):
         # The game thread may be blocked waiting for a screen that will never
@@ -461,6 +1298,6 @@ class MarketConqueror(App):
         # A fresh copy every turn: nothing from the previous turn is left over,
         # and the real company in Game isn't changed while the player plays.
         company = self.game.companies[self.game.turn]
-        self.turn_draft = TurnDraft(company, self.game.available_plots)
+        self.turn_draft = TurnDraft(company, self.game.available_plots, self.game.market, self.game.companies)
         # Returns the list of actions done this turn (see TurnScreen)
         return self._wait_for_screen(TurnScreen(self.game))
