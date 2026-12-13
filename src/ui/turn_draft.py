@@ -6,7 +6,10 @@ handed to Game when the turn ends.
 """
 
 from engine.actions import (Action, BuyPlot, SellPlot, BuildBuilding, BuyGood, SellGood, InvestIn,
-                            SellShares, BuyBackShares, UpgradeBuilding, SetBuildingOptions)
+                            SellShares, BuyBackShares, UpgradeBuilding, SetBuildingOptions,
+                            MineResource)
+from engine.buildings import REQUIRED, ToolsList
+import math
 from engine.buildings import Building
 from engine.companies import DIVIDEND_RATE
 from engine.buildings import round_half_up
@@ -98,10 +101,19 @@ class TurnDraft:
         return [a for a in self.actions if isinstance(a, BuildBuilding) and a.plot is plot]
 
     def used_space(self, plot: Plot) -> int:
-        """Space taken on the plot by its buildings plus the pending ones."""
-        built = sum(b.building_type.size for b in plot.buildings)
+        """Space taken on the plot: its buildings (with their upgrades),
+        buildings ordered this turn and upgrades ordered this turn."""
+        built = sum(b.space for b in plot.buildings)
         pending = sum(a.building_type.size for a in self.pending_builds(plot))
-        return built + pending
+        upgrades = sum(math.ceil(a.building.building_type.size / 2) for a in self.actions
+                       if isinstance(a, UpgradeBuilding) and any(a.building is b for b in plot.buildings))
+        return built + pending + upgrades
+
+    def plot_of(self, building: Building) -> Plot | None:
+        for plot in self.company.plots:
+            if any(b is building for b in plot.buildings):
+                return plot
+        return None
 
     def building_types_on(self, plot: Plot) -> list[BuildingType]:
         """Types already on the plot: built or pending."""
@@ -125,18 +137,100 @@ class TurnDraft:
 
     # ---------- Manpower ----------
 
-    def manpower_cost(self, building_type: BuildingType) -> int | None:
-        """Manpower this building needs with the tools the company has now.
-        None if a required tool is missing."""
-        return building_type.manpower_needed(self.company.inventory)
+    # ---------- Tools ----------
+    # Each tool can be used once per turn (to build, upgrade or mine one
+    # unit). Used tools are counted from this turn's actions.
+
+    def tools_used(self, tool: GameGoodType) -> int:
+        return sum(getattr(a, "tools_used", {}).get(tool, 0) for a in self.actions)
+
+    def free_tools(self, tool: GameGoodType) -> int:
+        """Units of a tool not used yet this turn."""
+        return self.company.amount_of(tool) - self.tools_used(tool)
+
+    def helpful_tool(self, tools: ToolsList) -> GameGoodType | None:
+        """The best free tool (lowest multiplier) among optional ones, or None."""
+        options = [(m, t) for t, m in tools if m != REQUIRED and self.free_tools(t) > 0]
+        return min(options, key=lambda o: o[0])[1] if options else None
+
+    def missing_required_tools(self, tools: ToolsList, units: int = 1) -> list[GameGoodType]:
+        """Required tools without enough free units (one per unit)."""
+        return [t for t, m in tools if m == REQUIRED and self.free_tools(t) < units]
+
+    # ---------- Manpower ----------
+
+    def manpower_cost(self, building_type: BuildingType, use_tool: bool = True) -> int | None:
+        """Manpower this building needs. With use_tool, the best free
+        helpful tool lowers it. None if a required tool isn't free."""
+        if self.missing_required_tools(building_type.tools):
+            return None
+        tool = self.helpful_tool(building_type.tools) if use_tool else None
+        return building_type.manpower_with(tool) if tool else building_type.manpower
+
+    def _tools_for(self, building_type: BuildingType, use_tool: bool) -> dict:
+        """Tools a build/upgrade uses: the required ones and, if chosen, the best helpful one."""
+        used = {t: 1 for t, m in building_type.tools if m == REQUIRED}
+        tool = self.helpful_tool(building_type.tools) if use_tool else None
+        if tool:
+            used[tool] = used.get(tool, 0) + 1
+        return used
 
     @property
     def manpower_left(self) -> int:
         """Manpower still available this turn: the turn's total minus what
-        the pending buildings use."""
+        buildings, upgrades and mining use."""
         return self.company.manpower - sum(
-            a.manpower for a in self.actions if isinstance(a, (BuildBuilding, UpgradeBuilding))
+            a.manpower for a in self.actions if isinstance(a, (BuildBuilding, UpgradeBuilding, MineResource))
         )
+
+    # ---------- Mining ----------
+
+    def resource_left(self, resource) -> int:
+        """Units of a plot resource left, counting what was mined this turn."""
+        mined = sum(a.amount for a in self.actions if isinstance(a, MineResource) and a.resource is resource)
+        return resource.amount - mined
+
+    def mining_cost(self, resource, amount: int, use_tools: bool) -> tuple[int, dict] | None:
+        """(manpower, tools used) to mine `amount` units. Each free helpful
+        tool helps one unit (best tools first). None if there aren't enough
+        free required tools (one per unit)."""
+        rtype = resource.resource_type.resource
+        if self.missing_required_tools(rtype.tools, amount):
+            return None
+        used = {t: amount for t, m in rtype.tools if m == REQUIRED}
+        total = 0.0
+        helped = 0
+        if use_tools:
+            for multiplier, tool in sorted((m, t) for t, m in rtype.tools if m != REQUIRED):
+                n = min(amount - helped, self.free_tools(tool) - used.get(tool, 0))
+                if n > 0:
+                    used[tool] = used.get(tool, 0) + n
+                    total += n * rtype.manpower * multiplier
+                    helped += n
+        total += (amount - helped) * rtype.manpower
+        return round_half_up(total), used
+
+    def mining_problem(self, resource, amount: int, use_tools: bool) -> str | None:
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if amount > self.resource_left(resource):
+            return f"There are only {self.resource_left(resource)} left."
+        cost = self.mining_cost(resource, amount, use_tools)
+        if cost is None:
+            tools = ", ".join(t.good.name for t, m in resource.resource_type.resource.tools if m == REQUIRED)
+            return f"You need a free {tools} for each unit."
+        if cost[0] > self.manpower_left:
+            return f"Not enough manpower: it needs {cost[0]}, you have {self.manpower_left} left."
+        return None
+
+    def mine(self, plot: Plot, resource, amount: int, use_tools: bool) -> str | None:
+        problem = self.mining_problem(resource, amount, use_tools)
+        if problem:
+            return problem
+        manpower, tools = self.mining_cost(resource, amount, use_tools)
+        self.actions.append(MineResource(plot, resource, amount, manpower, tools))
+        self._rebuild()
+        return None
 
     # ---------- Building ----------
 
@@ -150,10 +244,9 @@ class TurnDraft:
         if missing:
             listed = ", ".join(f"{good.good.name} ×{amount}" for good, amount in missing)
             return f"Not enough materials. Missing: {listed}"
-        cost = self.manpower_cost(building_type)
-        if cost is None:
-            tools = ", ".join(t.good.name for t in building_type.required_tools)
-            return f"You need these tools to build it: {tools}"
+        if self.missing_required_tools(building_type.tools):
+            tools = ", ".join(t.good.name for t in self.missing_required_tools(building_type.tools))
+            return f"Needs a free {tools} (1 use per turn)"
         # Not enough manpower isn't a problem: it's finished in later turns
         return None
 
@@ -188,19 +281,19 @@ class TurnDraft:
         """What buying the missing materials costs (interior first, then exterior)."""
         return self.plan_cost(self.materials_purchase_plan(building_type))
 
-    def buy_materials_and_build(self, plot: Plot, building_type: BuildingType) -> str | None:
+    def buy_materials_and_build(self, plot: Plot, building_type: BuildingType, use_tool: bool = True) -> str | None:
         """Buy the missing materials (interior first) and build. All or
         nothing: if any step fails, nothing changes. Returns None if it
         worked, or the reason it didn't."""
         return self._buy_materials_then(
             building_type,
-            lambda: None if self.build(plot, building_type)
+            lambda: None if self.build(plot, building_type, use_tool)
             else (self.build_problem(plot, building_type) or "It can't be built."),
         )
 
-    def buy_materials_and_upgrade(self, building: Building) -> str | None:
+    def buy_materials_and_upgrade(self, building: Building, use_tool: bool = True) -> str | None:
         """Same as buy_materials_and_build, but upgrading a building."""
-        return self._buy_materials_then(building.building_type, lambda: self.upgrade(building))
+        return self._buy_materials_then(building.building_type, lambda: self.upgrade(building, use_tool))
 
     def _buy_materials_then(self, building_type: BuildingType, then) -> str | None:
         cost = self.missing_materials_cost(building_type)
@@ -238,19 +331,25 @@ class TurnDraft:
         if missing:
             listed = ", ".join(f"{good.good.name} ×{amount}" for good, amount in missing)
             return f"Not enough materials. Missing: {listed}"
-        if self.manpower_cost(building.building_type) is None:
-            tools = ", ".join(t.good.name for t in building.building_type.required_tools)
-            return f"You need these tools to upgrade it: {tools}"
+        plot = self.plot_of(building)
+        extra = math.ceil(building.building_type.size / 2)
+        if plot and self.used_space(plot) + extra > plot.size:
+            return f"There isn't enough space on this plot: the upgrade needs {extra} more."
+        if self.missing_required_tools(building.building_type.tools):
+            tools = ", ".join(t.good.name for t in self.missing_required_tools(building.building_type.tools))
+            return f"Needs a free {tools} (1 use per turn)"
         return None
 
-    def upgrade(self, building: Building) -> str | None:
+    def upgrade(self, building: Building, use_tool: bool = True) -> str | None:
         """Upgrade a building one level: same materials and manpower as
         building it. Returns None if it worked, or the reason it didn't."""
         problem = self.upgrade_problem(building)
         if problem:
             return problem
-        cost = self.manpower_cost(building.building_type)
-        self.actions.append(UpgradeBuilding(building, manpower=min(cost, self.manpower_left), cost=cost))
+        cost = self.manpower_cost(building.building_type, use_tool)
+        action = UpgradeBuilding(building, manpower=min(cost, self.manpower_left), cost=cost)
+        action.tools_used = self._tools_for(building.building_type, use_tool)
+        self.actions.append(action)
         self._rebuild()
         return None
 
@@ -298,15 +397,16 @@ class TurnDraft:
             total += round_half_up(profit * percent / 100 * DIVIDEND_RATE)
         return total
 
-    def build(self, plot: Plot, building_type: BuildingType) -> bool:
+    def build(self, plot: Plot, building_type: BuildingType, use_tool: bool = True) -> bool:
         """Order a building on a plot. Returns False if it can't be built
         (see build_problem for the reason)."""
         if self.build_problem(plot, building_type):
             return False
-        # The cost is fixed when ordering it, with the tools owned now. This
-        # turn it takes all the manpower it can; the rest, in the next turns
-        cost = self.manpower_cost(building_type)
+        # The cost is fixed when ordering it, with the free tools chosen now.
+        # This turn it takes all the manpower it can; the rest, later turns
+        cost = self.manpower_cost(building_type, use_tool)
         action = BuildBuilding(plot, building_type, manpower=min(cost, self.manpower_left), cost=cost)
+        action.tools_used = self._tools_for(building_type, use_tool)
         self.actions.append(action)
         self._rebuild()  # spends the materials in the copy
         return True
@@ -327,7 +427,7 @@ class TurnDraft:
         """Goods put on sale this turn: they can still be bought back."""
         return [a for a in self.actions if isinstance(a, SellGood)]
 
-    def buy_back(self, sale: SellGood, amount: int) -> str | None:
+    def buy_back_sale(self, sale: SellGood, amount: int) -> str | None:
         """"Buy" your own goods put on sale this turn: cancels (part of) that
         sale for free. Returns None if it worked, or the reason it didn't."""
         if amount <= 0:
@@ -383,8 +483,8 @@ class TurnDraft:
             return "The amount must be 1 or more."
         if amount > self.company.amount_of(good):
             return f"You only have {self.company.amount_of(good)} {good.good.name}."
-        self.actions.append(SellGood(good, amount))
-        self._rebuild()
+        if not self._try(self.actions + [SellGood(good, amount)]):
+            return f"You've already used some of those {good.good.name} this turn."
         return None
 
     def cancel_action(self, action: Action) -> bool:
@@ -473,7 +573,7 @@ class TurnDraft:
         self._rebuild()
         return None
 
-    def buy_back(self, holder: Company, percent: int) -> str | None:
+    def buy_back_shares(self, holder: Company, percent: int) -> str | None:
         """Buy back part of your company from a company that owns it."""
         if percent <= 0:
             return "The percent must be 1 or more."
@@ -540,17 +640,24 @@ class TurnDraft:
                 inventory[action.good] = inventory.get(action.good, 0) + action.amount
             elif isinstance(action, SellGood):
                 inventory[action.good] = inventory.get(action.good, 0) - action.amount
+            elif isinstance(action, MineResource):
+                good = action.resource.resource_type.resource.good
+                inventory[good] = inventory.get(good, 0) + action.amount
 
         self._valid = self.company.money >= 0 and all(n >= 0 for n in inventory.values())
         # Pending buildings must still be possible: e.g. cancelling the
         # purchase of a required tool, or of the tool that lowered the
         # manpower, would break a building already ordered
-        manpower_used = sum(a.manpower for a in self.actions if isinstance(a, (BuildBuilding, UpgradeBuilding)))
+        manpower_used = sum(a.manpower for a in self.actions
+                            if isinstance(a, (BuildBuilding, UpgradeBuilding, MineResource)))
         if manpower_used > self.company.manpower:
             self._valid = False
+        # Tools used this turn must still be owned (e.g. selling or cancelling
+        # the purchase of a drill that was already used is refused)
+        used: dict = {}
         for action in self.actions:
-            if isinstance(action, BuildBuilding):
-                needed = action.building_type.manpower_needed(inventory)
-                if needed is None or needed > action.cost:
-                    self._valid = False
+            for tool, n in getattr(action, "tools_used", {}).items():
+                used[tool] = used.get(tool, 0) + n
+        if any(inventory.get(tool, 0) < n for tool, n in used.items()):
+            self._valid = False
         self.company.inventory = {good: n for good, n in inventory.items() if n > 0}

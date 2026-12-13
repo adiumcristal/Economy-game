@@ -78,6 +78,20 @@ class GameBuildingTypes(Enum):
         return BUILDINGS[self]
 
 
+# Which CSV is being read, for error messages (resources.py changes it)
+_source = "buildings.csv"
+
+
+def parse_tools_cell(text: str, name: str, source: str) -> "ToolsList":
+    """Read a Tools cell (same format as buildings.csv) from another CSV."""
+    global _source
+    _source = source
+    try:
+        return _parse_tools(text, name)
+    finally:
+        _source = "buildings.csv"
+
+
 # One "(GOOD, number)" pair, e.g. "(WOOD, 4)" or, for tools, "(DRILL, 0.5)"
 # or "(DRILL, INF)"
 _PAIR = re.compile(r"\(\s*([A-Za-z_ ]+?)\s*,\s*(\d+(?:\.\d+)?|INF)\s*\)", re.IGNORECASE)
@@ -91,7 +105,7 @@ def _parse_pairs(text: str, building: str, column: str) -> list[tuple[GameGoodTy
     if text in ("", "[]"):
         return []
 
-    where = f"buildings.csv, building '{building}', column '{column}'"
+    where = f"{_source}, '{building}', column '{column}'"
     expected = "Expected something like [(WOOD, 4), (ROCK, 2)]"
 
     if not (text.startswith("[") and text.endswith("]")):
@@ -124,7 +138,7 @@ def _parse_goods_list(text: str, building: str, column: str) -> GoodsList:
     for good, number in _parse_pairs(text, building, column):
         if number == "INF" or "." in number:
             raise ValueError(
-                f"buildings.csv, building '{building}', column '{column}': "
+                f"{_source}, '{building}', column '{column}': "
                 f"the amount of {good.name} must be a whole number "
                 f"(INF and decimals are only allowed in Tools)"
             )
@@ -142,7 +156,7 @@ def _parse_tools(text: str, building: str) -> ToolsList:
         multiplier = float(number)
         if multiplier <= 0:
             raise ValueError(
-                f"buildings.csv, building '{building}', column 'Tools': "
+                f"{_source}, '{building}', column 'Tools': "
                 f"the multiplier of {good.name} must be greater than 0 (or INF)"
             )
         tools.append((good, multiplier))
@@ -154,7 +168,7 @@ def _parse_int(text: str, building: str, column: str) -> int:
         return int(text.strip())
     except ValueError:
         raise ValueError(
-            f"buildings.csv, building '{building}', column '{column}': "
+            f"{_source}, '{building}', column '{column}': "
             f"'{text}' must be a whole number"
         ) from None
 
@@ -195,6 +209,7 @@ BUILDINGS = load_buildings()
 
 
 MAX_LEVEL = 4               # level 1 + 3 upgrades
+# Each upgrade takes half the building's size (rounded up) of extra space
 OUTPUT_BONUS_PER_LEVEL = 0.5  # each upgrade adds +50% output (same inputs)
 
 
@@ -223,6 +238,17 @@ class Building():
     @property
     def under_construction(self) -> bool:
         return self.manpower_remaining > 0
+
+    @staticmethod
+    def space_at(building_type: BuildingType, level: int) -> int:
+        """Space a building takes at a level: its size + half its size
+        (rounded up) for each upgrade."""
+        return building_type.size + math.ceil(building_type.size / 2) * (level - 1)
+
+    @property
+    def space(self) -> int:
+        """Space it takes now (an upgrade in progress already reserves it)."""
+        return Building.space_at(self.building_type, self.level + (1 if self.upgrading else 0))
 
     @property
     def can_upgrade(self) -> bool:

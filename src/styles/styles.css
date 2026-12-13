@@ -438,7 +438,13 @@ BuyMaterialsDialog {
     background: $background 60%;
 }
 
-#materials_dialog {
+UseToolDialog {
+    align: center middle;
+    background: $background 60%;
+}
+
+/* Both dialogs (buy materials, use tool) share this box */
+.dialog_box {
     width: 70;
     height: auto;
     background: $panel;
@@ -449,7 +455,7 @@ BuyMaterialsDialog {
 }
 
 /* The buttons follow the text (not stuck to the bottom like in forms) */
-#materials_dialog .form_buttons {
+.dialog_box .form_buttons {
     dock: none;
     margin-top: 1;
 }
@@ -461,7 +467,7 @@ BuyMaterialsDialog {
 
 
 /* "Buy and build" when there isn't enough money: clearly greyed out */
-#materials_dialog Button:disabled {
+.dialog_box Button:disabled {
     background: $surface;
     color: $text-disabled;
 }
@@ -525,3 +531,21 @@ BuyMaterialsDialog {
     color: $background;
 }
 
+
+/* Buttons of the dialogs: a bit of space between them */
+.dialog_box .form_buttons Button {
+    width: auto;
+    min-width: 12;
+}
+
+/* Mining rows of your plots */
+.mining_title {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+/* The status text of the bottom bars lives in a LiveSection: it takes the
+   free space, pushing Back to the right */
+.bar_section {
+    width: 1fr;
+}

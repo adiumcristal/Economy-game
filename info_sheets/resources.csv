@@ -1,5 +1,5 @@
-Name,Good
-Iron ore, IRON
-Copper ore, COPPER 
-Diamond ore, DIAMOND
-Wild cow, COW
+Name,Good,Manpower,Tools
+Iron ore,IRON,20,"[(DRILL, 0.5)]"
+Copper ore,COPPER,15,"[(DRILL, 0.5)]"
+Diamond ore,DIAMOND,40,"[(DRILL, INF)]"
+Wild cow,COW,10,

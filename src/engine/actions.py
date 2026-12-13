@@ -32,6 +32,7 @@ class BuildBuilding(Action):
         self.building_type = building_type
         self.cost = cost          # total manpower it needs (with the tools owned when ordered)
         self.manpower = manpower  # manpower spent this turn
+        self.tools_used: dict = {}  # {tool: 1} tools used this turn for it
 
     @property
     def remaining(self) -> int:
@@ -88,6 +89,7 @@ class UpgradeBuilding(Action):
         self.building = building
         self.cost = cost          # total manpower
         self.manpower = manpower  # manpower spent this turn
+        self.tools_used: dict = {}  # {tool: 1} tools used this turn for it
 
     @property
     def remaining(self) -> int:
@@ -100,4 +102,15 @@ class SetBuildingOptions(Action):
         self.building = building
         self.active = active
         self.autosell = autosell
+
+class MineResource(Action):
+    """Mine `amount` units of a resource of one of your plots. The plot's
+    resource goes down and you get the good it gives."""
+
+    def __init__(self, plot:Plot, resource, amount:int, manpower:int, tools_used:dict):
+        self.plot = plot
+        self.resource = resource      # engine.resources.Resource of the plot
+        self.amount = amount
+        self.manpower = manpower
+        self.tools_used = tools_used  # {tool: how many used this turn}
 

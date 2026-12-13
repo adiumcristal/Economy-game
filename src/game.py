@@ -349,6 +349,13 @@ class Game:
                 else:
                     action.building.level += 1
 
+            elif isinstance(action, MineResource):
+                action.resource.amount -= action.amount
+                if action.resource.amount <= 0:
+                    action.plot.resources.remove(action.resource)
+                good = action.resource.resource_type.resource.good
+                company.inventory[good] = company.amount_of(good) + action.amount
+
             elif isinstance(action, SetBuildingOptions):
                 action.building.active = action.active
                 action.building.autosell = action.autosell
