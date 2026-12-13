@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from engine.actions import CompanyNames
-from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn
+from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage
 
 from engine.companies import CompanyType, Company
 
@@ -25,6 +25,8 @@ class GameUI:
             return self._ask_company_names(task)
         if isinstance(task, ShowTurn):
             return self._show_turn()
+        if isinstance(task, ShowMessage):
+            print(f"{task.title}: {task.text}")
 
     def _ask_company_names(self, company_names_task: AskCompanyNames):
 

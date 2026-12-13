@@ -67,7 +67,7 @@ class TurnDraft:
         Buying back a plot sold this turn just undoes that sale."""
         if self.is_pending_sale(plot):
             return self.cancel(plot)
-        if self.company.money <= plot.price:
+        if self.company.money <= self.company.buy_price(plot.price):
             return False
         self.actions.append(BuyPlot(plot))
         self._rebuild()
@@ -272,8 +272,8 @@ class TurnDraft:
 
     def plan_cost(self, plan: list[tuple[GameGoodType, int, Listing | None]]) -> int:
         return sum(
-            amount * (self.goods_market.interior_price(good) if listing
-                      else self.goods_market.exterior_buy_price(good))
+            self.company.buy_price(amount * (self.goods_market.interior_price(good) if listing
+                                             else self.goods_market.exterior_buy_price(good)))
             for good, amount, listing in plan
         )
 
@@ -372,6 +372,11 @@ class TurnDraft:
         if (active, autosell) != (building.active, building.autosell):
             self.actions.append(SetBuildingOptions(building, active, autosell))
 
+    def boost(self, plot: Plot, building_type: BuildingType) -> float:
+        """Production bonus of a building type on a plot: the plot's features
+        plus the company's own bonus (bots)."""
+        return plot.boost_for(building_type) + self.company.production_bonus
+
     # ---------- Expected income ----------
 
     def expected_income(self) -> int:
@@ -387,8 +392,9 @@ class TurnDraft:
                     # An upgrade finished this turn already produces at the new level
                     upgrade = self.pending_upgrade(building)
                     level = building.level + (1 if upgrade and not upgrade.remaining else 0)
+                    boost = self.boost(plot, building.building_type)
                     total += sum(market.price(good) * amount
-                                 for good, amount in Building.output_at(building.building_type, level))
+                                 for good, amount in Building.output_at(building.building_type, level, boost))
         for company in self.companies:
             percent = self.my_share_of(company)
             if company is self.original or percent == 0:
@@ -447,7 +453,7 @@ class TurnDraft:
             unit = self.goods_market.exterior_buy_price(action.good)
         else:
             unit = self.goods_market.interior_price(action.good)
-        return unit * action.amount
+        return self.company.buy_price(unit * action.amount)
 
     def others_listings(self) -> list[Listing]:
         """Interior listings of other companies, each one separately."""
@@ -611,8 +617,8 @@ class TurnDraft:
 
         self.company.money = (
             self.original.money
-            - sum(p.price for p in bought)
-            + sum(p.price for p in sold)
+            - sum(self.company.buy_price(p.price) for p in bought)
+            + sum(self.company.sell_price(p.price) for p in sold)
             # Goods: purchases are paid now; sales are paid later (when
             # someone buys them), so they don't add money here
             - sum(self.good_cost(a) for a in self.actions if isinstance(a, BuyGood))

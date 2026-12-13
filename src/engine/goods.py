@@ -37,6 +37,19 @@ class GameGoodType(Enum):
     DRILL = auto()
     FOOD = auto()
     STEEL = auto()
+    COAL = auto()
+    GOLD = auto()
+    PLANKS = auto()
+    SAND = auto()
+    GLASS = auto()
+    FISH = auto()
+    MEAT = auto()
+    LEATHER = auto()
+    CLOTHES = auto()
+    WHEAT = auto()
+    BREAD = auto()
+    FURNITURE = auto()
+    JEWELRY = auto()
 
     @property
     def good(self) -> Good:

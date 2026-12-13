@@ -1,7 +1,8 @@
 import random
 from engine.resources import Resource
 
-from engine.buildings import Building
+from engine.buildings import Building, BuildingType
+from engine.plot_features import PlotFeature, random_features
 
 class Plot:
     """Defines the characteristics of a plot a company can buy."""
@@ -96,7 +97,8 @@ class Plot:
 
     def __init__(self, name: str = "", size: int = 10, relief: int = 0,
                  resources: list[Resource] | None = None,
-                 rng: random.Random | None = None) -> None:
+                 rng: random.Random | None = None,
+                 features: list[PlotFeature] | None = None) -> None:
         if rng is None:
             rng = random.Random()
         if name == "":
@@ -111,11 +113,20 @@ class Plot:
 
         self.buildings: list[Building] = []
 
+        # River, forest, mountains... (random if not given): they give some
+        # buildings a production bonus on this plot, see plot_features.py
+        self.features: list[PlotFeature] = features if features is not None else random_features(rng)
+
+    def boost_for(self, building_type: BuildingType) -> float:
+        """Production bonus this plot gives a building type: 0.5 = +50%."""
+        return sum(f.boost_for(building_type) for f in self.features)
+
     @property
     def price(self) -> int:
         self._price= 500000
         self._price += self.size*40000
         for resource in self.resources:
             self._price += int(resource.resource_type.resource.good.good.base_price*0.8*resource.amount)
+        self._price += sum(feature.value for feature in self.features)
         return self._price
         

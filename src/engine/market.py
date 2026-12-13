@@ -99,8 +99,10 @@ class Market:
             raise ValueError(f"That listing only has {listing.amount} {listing.good.name}")
         total = amount * self.interior_price(listing.good)
         listing.amount -= amount
-        listing.seller.money += total  # the seller is paid now
-        listing.seller.income += total
+        # The seller is paid now (with its sell bonus, if it has one)
+        paid = listing.seller.sell_price(total)
+        listing.seller.money += paid
+        listing.seller.income += paid
         self.listings = [l for l in self.listings if l.amount > 0]
         return total
 
@@ -110,7 +112,7 @@ class Market:
         Returns what was sold (e.g. to tell the player)."""
         unsold = [l for l in self.listings if l.seller is seller]
         for listing in unsold:
-            earned = listing.amount * self.price(listing.good)
+            earned = seller.sell_price(listing.amount * self.price(listing.good))
             seller.money += earned
             seller.income += earned
         self.listings = [l for l in self.listings if l.seller is not seller]

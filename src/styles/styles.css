@@ -181,6 +181,11 @@ Button.-primary {
     width: 100%;
 }
 
+/* End turn: alone in its row, across both columns */
+#turn_actions #end_turn {
+    column-span: 2;
+}
+
 /* ---------- Plots screen ---------- */
 
 /* Money line above the columns: grey label, gold amount (set in the code).
@@ -547,5 +552,89 @@ UseToolDialog {
 /* The status text of the bottom bars lives in a LiveSection: it takes the
    free space, pushing Back to the right */
 .bar_section {
+    width: 1fr;
+}
+
+/* ---------- Plot features ---------- */
+
+/* "River · Forest" on plot cards */
+.plot_features {
+    text-style: italic;
+}
+
+/* Card listing the plot's features and their bonuses (buildings screen) */
+.plot_card.features_card {
+    border-left: tall $success;
+}
+
+/* ---------- Plot info dialog ---------- */
+
+PlotInfoDialog {
+    align: center middle;
+    background: $background 60%;
+}
+
+/* Taller than the other dialogs, and it scrolls if it doesn't fit */
+#plot_info {
+    width: 90;
+    max-height: 90%;
+}
+
+/* Info button on plot cards: neutral grey */
+.plot_action.info_plot {
+    background: $surface;
+    color: $text;
+}
+
+.plot_action.info_plot:hover,
+.plot_action.info_plot:focus {
+    background: $secondary;
+    color: $background;
+}
+
+/* ---------- Debugging ---------- */
+
+/* Checkboxes of the create game screen */
+#create_game_form Checkbox {
+    background: $panel;
+    border: none;
+    padding: 0;
+    margin-bottom: 1;   /* a blank line between the options */
+}
+
+#create_game_form Checkbox:focus {
+    background: $boost;
+}
+
+/* Info only shown with a debug option */
+.plot_card.debug_card {
+    border-left: tall $warning;
+}
+
+/* The box of each checkbox: grey when off, green when on */
+#create_game_form Checkbox > .toggle--button {
+    background: $panel-lighten-2;
+    color: $panel-lighten-2;
+}
+
+#create_game_form Checkbox.-on > .toggle--button {
+    background: $success-muted;
+    color: $success;
+}
+
+/* ---------- History screen ---------- */
+
+#history_columns {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+/* Each event: purple stripe */
+.plot_card.history_event {
+    border-left: tall $secondary;
+}
+
+/* The event text can be long: let it wrap */
+.history_event .plot_name {
     width: 1fr;
 }

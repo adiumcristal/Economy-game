@@ -3,3 +3,8 @@ Iron ore,IRON,20,"[(DRILL, 0.5)]"
 Copper ore,COPPER,15,"[(DRILL, 0.5)]"
 Diamond ore,DIAMOND,40,"[(DRILL, INF)]"
 Wild cow,COW,10,
+Coal seam,COAL,15,"[(DRILL, 0.5)]"
+Gold ore,GOLD,50,"[(DRILL, INF)]"
+Forest,WOOD,8,
+Sand dunes,SAND,5,
+Fish shoal,FISH,10,

@@ -45,6 +45,12 @@ class Company:
         # (see Game._pay_dividends)
         self.income: int = 0
         self.spending: int = 0
+
+        # Advantages (bots, depending on their level; 0 for players):
+        # extra production, cheaper purchases and better sales
+        self.production_bonus: float = 0.0  # 0.1 = +10% output
+        self.buy_discount: float = 0.0      # 0.05 = pays 5% less when buying
+        self.sell_bonus: float = 0.0        # 0.05 = gets 5% more when selling
         # Goods the company owns: {good: amount}. A good that isn't in the
         # dict is the same as having 0 of it.
         self.inventory: dict[GameGoodType, int] = dict(inventory) if inventory else {}
@@ -82,7 +88,18 @@ class Company:
                               inventory=self.inventory)  # Company() makes its own copy of the dict
         new_company.manpower_per_turn = self.manpower_per_turn
         new_company.manpower = self.manpower
+        new_company.production_bonus = self.production_bonus
+        new_company.buy_discount = self.buy_discount
+        new_company.sell_bonus = self.sell_bonus
         return new_company
+
+    def buy_price(self, price: int) -> int:
+        """What this company really pays for something that costs `price`."""
+        return round(price * (1 - self.buy_discount))
+
+    def sell_price(self, price: int) -> int:
+        """What this company really gets for something sold at `price`."""
+        return round(price * (1 + self.sell_bonus))
 
     def amount_of(self, good: GameGoodType) -> int:
         """How many units of a good the company has (0 if none)."""
