@@ -119,9 +119,10 @@ class Game:
 
     def start_game(self, game_ui, player_amount: int = 2, bot_amount: int = 5, game_config: GameConfig | None = None):
         self.game_ui = game_ui
-        
+
         if game_config is None:
-            self.game_config = GameConfig()
+            game_config = GameConfig()
+        self.game_config = game_config
 
         company_names = game_ui.do_task(AskCompanyNames(player_amount))
 
