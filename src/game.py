@@ -22,7 +22,7 @@ class GameConfig:
     """Defines the configuration for a game"""
 
     bot_dificulty: int = 3
-    starting_money: int = 1000000
+    starting_money: int = 300000
     total_plots: int = 30
 
 
@@ -120,6 +120,8 @@ class Game:
     def start_game(self, game_ui, player_amount: int = 2, bot_amount: int = 5, game_config: GameConfig | None = None):
         self.game_ui = game_ui
 
+        game_rng = random.Random()
+
         if game_config is None:
             game_config = GameConfig()
         self.game_config = game_config
@@ -135,9 +137,11 @@ class Game:
         self.companies:list[Company] = []
 
         for name in company_names[0].names:
-            self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=1000000, plots=None))
+            self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=self.game_config.starting_money, plots=[Plot(name=f"{name}'s fields", size=10, relief=0, resources= None, rng=game_rng)]))
         for bot in range(bot_amount):
-            self.companies.append(Company(name=f"{random.choice(self.COMPANY_NAMES)} {random.choice(self.COMPANY_SUFFIXES)}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=None))
+            new_company_name = random.choice(self.COMPANY_NAMES)
+            new_company_suffix = random.choice(self.COMPANY_SUFFIXES)
+            self.companies.append(Company(name=f"{new_company_name} {new_company_suffix}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=[Plot(name=f"{new_company_name} fields", size=10, relief=0, resources= None, rng=game_rng)]))
 
         random.shuffle(self.companies)
 
@@ -149,7 +153,7 @@ class Game:
             new_resource_types:list[GameResourceTypes] = random.sample(list(GameResourceTypes), resources_amount)
             for i in range(resources_amount):
                 new_plot_resources.append(Resource(new_resource_types[i], random.randint(1,5)))
-            new_plot = Plot(name="", size=random.randint(4, 50), resources=new_plot_resources)
+            new_plot = Plot(name="", size=random.randint(4, 50), resources=new_plot_resources, rng=game_rng)
             self.available_plots.append(new_plot)
 
 

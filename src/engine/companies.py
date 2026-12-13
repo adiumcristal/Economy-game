@@ -10,7 +10,7 @@ class Company:
 
     counter: int = 0
 
-    def __init__(self, name: str = "", type: CompanyType = CompanyType.BOT, money: int = 1000000, plots: list[Plot] | None = None) -> None:
+    def __init__(self, name: str = "", type: CompanyType = CompanyType.BOT, money: int = 300000, plots: list[Plot] | None = None) -> None:
 
         if not isinstance(money, int):
             raise Exception("Money must be an integer")
@@ -23,7 +23,8 @@ class Company:
 
         self._money: int = money
         self._plots: list[Plot] = plots if plots is not None else []
-        self.type = type
+        self.type:CompanyType = type
+        self.total_actions:int = 1
 
     @property
     def money(self) -> int:
@@ -47,3 +48,21 @@ class Company:
     @property
     def plots(self) -> list[Plot]:
         return self._plots
+
+    def copy(self) -> "Company":
+        """A copy to work with without changing this company.
+
+        The copy has its own plot list (adding/removing plots doesn't touch
+        the original), but the Plot objects inside are the same ones, so they
+        can still be compared with `is` against the game's plots."""
+        new_company = Company(name=self.name, type=self.type, money=self.money, plots=list(self.plots))
+        new_company.total_actions = self.total_actions
+        return new_company
+
+    def calculate_value(self) -> int:
+        total_value = 0
+        
+        for plot in self.plots:
+            total_value += plot.price
+
+        return total_value
