@@ -49,6 +49,24 @@ class GameConfig:
     investment_rounds: int = 40
 
 
+# Game length presets (create game screen): the rounds and the victory
+# conditions that fit them. Shorter games make the victories easier, but not
+# in proportion: the economy grows faster and faster, so the targets were
+# measured with bots (tools/simulate.py --preset N). To add a preset (e.g.
+# 750 or 1000 rounds), add a line and tune it with that tool.
+PRESETS: dict[int, dict[str, int]] = {
+    100: {"wealth_target": 100_000_000, "investment_rounds": 10},
+    250: {"wealth_target": 600_000_000, "investment_rounds": 20},
+    500: {"wealth_target": 2_500_000_000, "investment_rounds": 40},
+}
+DEFAULT_PRESET = 500
+
+
+def preset_config(rounds: int, **fields) -> "GameConfig":
+    """A GameConfig with the rounds and victory conditions of a preset."""
+    return GameConfig(max_rounds=rounds, **PRESETS[rounds], **fields)
+
+
 @dataclass
 class VictoryStanding:
     """Who is winning one kind of victory (for the Victories screen).

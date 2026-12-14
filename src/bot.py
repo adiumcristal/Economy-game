@@ -55,8 +55,8 @@ def set_bot_advantages(company: Company, level: int) -> None:
 # own heritage
 SAVE_RATIO = 1.0
 # Each turn, a controlled bot that can afford it buys itself free with this
-# chance per level (level 3: 30%)
-ESCAPE_CHANCE_PER_LEVEL = 0.10
+# chance per level (level 3: 3%)
+ESCAPE_CHANCE_PER_LEVEL = 0.01
 # Money a bot always keeps when investing for a takeover
 TAKEOVER_KEEP = 50_000
 

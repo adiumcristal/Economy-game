@@ -14,7 +14,7 @@ from textual.containers import Vertical, Horizontal, VerticalScroll, HorizontalS
 from typing import cast
 
 from enum import Enum, auto
-from game import Game, GameConfig
+from game import Game, GameConfig, PRESETS, DEFAULT_PRESET
 
 from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage, ShowVictory
 
@@ -95,12 +95,27 @@ class CreateGameMenu(Screen):
                     yield Static("Total plots", classes="field_label")
                     yield Input(value="30", type="integer", id="total_plots")
 
+                    # Length preset: fills the rounds and the victory
+                    # conditions below (they can still be changed by hand)
+                    preset = PRESETS[DEFAULT_PRESET]
+                    yield Static("Game length", classes="field_label")
+                    yield Select([(f"{n} rounds", n) for n in sorted(PRESETS)], value=DEFAULT_PRESET,
+                                 allow_blank=False, id="select_preset")
+
                     yield Static("Rounds", classes="field_label")
-                    yield Input(value="500", type="integer", id="max_rounds")
+                    yield Input(value=str(DEFAULT_PRESET), type="integer", id="max_rounds")
 
                     yield Static("Wealth to win", classes="field_label")
-                    yield Input(value="2500000000", type="integer", id="wealth_target",
+                    yield Input(value=str(preset["wealth_target"]), type="integer", id="wealth_target",
                                 tooltip="Heritage that wins the game. 0 = no victory by wealth")
+
+                    yield Static("Invest % to win", classes="field_label")
+                    yield Input(value=str(GameConfig.investment_percent), type="integer", id="investment_percent",
+                                tooltip="Percent of every company to own to win. 0 = no victory by investment")
+
+                    yield Static("Rounds keeping it", classes="field_label")
+                    yield Input(value=str(preset["investment_rounds"]), type="integer", id="investment_rounds",
+                                tooltip="Rounds in a row you must keep that percent of everyone to win")
 
                 # Options to test the game. Off by default
                 yield Static("Debugging", classes="detail_title")
@@ -112,6 +127,16 @@ class CreateGameMenu(Screen):
                     yield Button("Create Game", id="create_game", variant="primary")
 
         yield Footer()
+
+    def on_select_changed(self, event: Select.Changed):
+        """A length preset fills the rounds and its victory conditions."""
+        if event.select.id != "select_preset" or event.select.is_blank():
+            return
+        rounds = cast(int, event.value)
+        self.query_one("#max_rounds", Input).value = str(rounds)
+        for field, value in PRESETS[rounds].items():
+            self.query_one(f"#{field}", Input).value = str(value)
+
 
 class ChoosePlayerNames(Screen[list[str] | None]):
     """Asks for the company names. Dismisses with the list of names,
@@ -1779,6 +1804,15 @@ class MarketConqueror(App):
         except ValueError:
             wealth_target = 0
 
+        # Victory by investment: percent 0 (or empty) turns it off
+        def optional(field_id: str) -> int:
+            try:
+                return max(0, int(screen.query_one(field_id, Input).value or 0))
+            except ValueError:
+                return 0
+        investment_percent = min(100, optional("#investment_percent"))
+        investment_rounds = max(1, optional("#investment_rounds"))
+
         numbers: dict[str, int] = {}
         for name, field in inputs.items():
             try:
@@ -1795,6 +1829,8 @@ class MarketConqueror(App):
             numbers["Total plots"],
             max_rounds=numbers["Rounds"],
             wealth_target=wealth_target,
+            investment_percent=investment_percent,
+            investment_rounds=investment_rounds,
             debug_control_bots=screen.query_one("#debug_control_bots", Checkbox).value,
             debug_show_inventories=screen.query_one("#debug_show_inventories", Checkbox).value,
         )
