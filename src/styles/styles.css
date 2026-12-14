@@ -600,6 +600,14 @@ PlotInfoDialog {
     margin-bottom: 1;   /* a blank line between the options */
 }
 
+/* A checkbox in the fields grid (e.g. Cheaper buildings): on the same
+   line as its label, which is centered in a 3-line row */
+#create_game_form #create_game_fields Checkbox {
+    height: 3;
+    padding: 1 0 0 0;
+    margin: 0;
+}
+
 #create_game_form Checkbox:focus {
     background: $boost;
 }
@@ -762,7 +770,45 @@ Toast {
     margin-top: 1;
 }
 
-SabotageDialog {
+SabotageDialog,
+PrepareSabotageDialog {
     align: center middle;
     background: $background 60%;
+}
+
+/* ---------- Building categories / magnificent buildings ---------- */
+
+/* "Primary buildings", "Magnificent buildings"... in the catalog */
+.category_title {
+    margin-top: 1;
+}
+
+/* Magnificent buildings: gold stripe and a slightly lighter card */
+.plot_card.magnificent {
+    border-left: tall $accent;
+    background: $accent 8%;
+}
+
+/* Hire workers and bank boxes (turn screen): above the action buttons */
+#hire_box,
+#bank_box {
+    height: auto;
+    background: $background;
+    border-left: tall $primary;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+/* Magnificent buildings to play with (create game): two columns of checkboxes */
+#magnificent_choice {
+    grid-size: 2;
+    grid-rows: 1;
+    grid-gutter: 1 2;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#create_game_form #magnificent_choice Checkbox {
+    height: 1;
+    margin: 0;
 }

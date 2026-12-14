@@ -36,6 +36,57 @@ import random
 from engine.buildings import BUILDINGS, Building, BuildingType
 from engine.companies import Company, DIVIDEND_RATE
 from engine.control import CONTROL_PERCENT
+from engine.magnificent import MAGNIFICENT_TYPES, MAX_PROTECTION
+from engine import magnificent
+from engine.plots import plots_manpower
+from engine import finance
+
+# A bot without a goal chooses a magnificent building to save for with this
+# chance per turn and level, once its heritage is this many times its cost
+MAGNIFICENT_CHANCE_PER_LEVEL = 0.02
+MAGNIFICENT_HERITAGE_RATIO = 1.5
+# With fewer rounds left than this, it needs to be less rich to start
+MAGNIFICENT_PATIENCE_ROUNDS = 150
+# ... but never less than this part of the normal heritage
+MAGNIFICENT_MIN_PATIENCE = 0.6
+# One away from winning by magnificent, it needs this part of that heritage
+MAGNIFICENT_CLOSE_RATIO = 1.0
+# ... and chooses one to save for with this chance per turn
+MAGNIFICENT_CLOSE_CHANCE = 0.06
+
+# Market cycles: rounds ahead it looks at to value things, and it keeps a
+# good instead of selling it if in HOLD_ROUNDS it expects it HOLD_GAIN x dearer
+FORECAST_ROUNDS = (5, 10, 15)
+HOLD_ROUNDS = 5
+HOLD_GAIN = 1.10
+
+# Loans: when short of money, a bot borrows with this chance per turn this
+# part of its heritage
+BORROW_CHANCE = 0.3
+BORROW_SHARE = 0.15
+
+# Sabotage: victims are chosen with weight (how close to winning)^FOCUS;
+# DESPERATE when someone is this close to winning; a magnificent sabotage
+# with less chance than HOPELESS is only tried if desperate or if the loot
+# x chance pays the cost and GOOD_SABOTAGE_PROFIT more
+SABOTAGE_FOCUS = 3
+DESPERATE_THREAT = 0.9
+HOPELESS_CHANCE = 0.05
+GOOD_SABOTAGE_PROFIT = 0.5
+
+# Hiring workers: only with this much spare money, and with this part of it
+HIRE_MIN_SPARE = 2_000_000
+HIRE_SHARE = 0.25
+
+# What a point of manpower per turn is worth (about what mining pays)
+MANPOWER_VALUE = 2500
+
+# A bot doesn't start new buildings while its buildings under construction
+# still need more than this many turns of its manpower
+MAX_BACKLOG_TURNS = 2
+
+# Normal buildings (magnificent ones have their own logic, see play)
+NORMAL_TYPES = [t for t in BUILDINGS.values() if not t.is_magnificent]
 from engine.goods import GameGoodType
 from ui.turn_draft import TurnDraft
 
@@ -63,13 +114,17 @@ TAKEOVER_KEEP = 50_000
 
 class Bot:
     def __init__(self, draft: TurnDraft, level: int, rng: random.Random, rounds_left: int = 500,
-                 investment_rounds: int = 0):
+                 investment_rounds: int = 0, magnificent_target: int = 0, threats: dict | None = None):
         self.draft = draft
         self.level = level
         self.rng = rng
         self.rounds_left = rounds_left
         # Rounds needed to win by investment (0 = that victory is off)
         self.investment_rounds = investment_rounds
+        # Magnificent buildings needed to win (0 = that victory is off)
+        self.magnificent_target = magnificent_target
+        # How close each company is to winning (0-1), see Game.threats
+        self.threats = threats or {}
         # An investor saving for a takeover doesn't build (see play)
         self.saving = False
         # An investment is worth it if it pays itself back well before the
@@ -94,13 +149,26 @@ class Bot:
         spread = 0.5 / self.level
         return self.rng.uniform(1 - spread, 1 + spread)
 
-    def profit_per_turn(self, plot, building_type: BuildingType, level: int = 1) -> float:
+    def future_price(self, good) -> float:
+        """What it expects a good to be worth over the next rounds: it reads
+        the market cycles (a player could guess them by watching)."""
+        cache = self.__dict__.setdefault("_future", {})
+        if good not in cache:
+            cache[good] = sum(self.market.forecast(good, k) for k in FORECAST_ROUNDS) / len(FORECAST_ROUNDS)
+        return cache[good]
+
+    def profit_per_turn(self, plot, building_type: BuildingType, level: int = 1,
+                        future: bool = True) -> float:
         """Rough profit of a building on a plot: outputs at market price
-        minus inputs (a bit more expensive, they may have to be bought)."""
+        minus inputs (a bit more expensive, they may have to be bought).
+        By default at the prices it expects in the next rounds (it builds
+        for what will pay); future=False uses today's prices."""
+        price = self.future_price if future else self.market.price
         boost = self.draft.boost(plot, building_type)
-        outputs = sum(self.market.price(g) * n for g, n in Building.output_at(building_type, level, boost))
-        inputs = sum(self.market.price(g) * n * 1.2 for g, n in Building.inputs_at(building_type, level))
-        return outputs - inputs
+        outputs = sum(price(g) * n for g, n in Building.output_at(building_type, level, boost))
+        inputs = sum(price(g) * n * 1.2 for g, n in Building.inputs_at(building_type, level))
+        upkeep = sum(self.market.price(g) * n for g, n in building_type.materials) * finance.MAINTENANCE_RATE
+        return outputs - inputs - upkeep
 
     def needed_goods(self) -> dict[GameGoodType, int]:
         """Goods it keeps instead of selling: all its tools, and two turns
@@ -120,11 +188,15 @@ class Bot:
     def play(self) -> None:
         self.turn_on_buildings()
         self.sell_surplus()
+        self.protect_magnificent()
         self.play_control()
+        self.plan_magnificent()
         if self.saving:
             # Saving for a takeover: no new buildings, plots or investments
             self.mine()
             return
+        self.manage_debt()
+        self.maybe_hire()
         for _ in range(3):  # a few buildings per turn at most
             if not self.build_best():
                 break
@@ -135,6 +207,7 @@ class Bot:
         self.mine()
         self.invest()
         self.maybe_sabotage()
+        self.maybe_prepare_sabotage()
 
     def turn_on_buildings(self) -> None:
         for plot in self.company.plots:
@@ -142,17 +215,71 @@ class Bot:
                 self.draft.set_options(building, active=True, autosell=False)
 
     def sell_surplus(self) -> None:
+        """Sell what it doesn't need, except goods it expects to be worth
+        clearly more soon (it keeps them for the top of their cycle), unless
+        it's short of money."""
         keep = self.needed_goods()
+        short = self.company.money < self.reserve
         for good, amount in list(self.company.inventory.items()):
             surplus = amount - keep.get(good, 0)
-            if surplus > 0:
-                self.draft.sell_good(good, surplus)
+            if surplus <= 0:
+                continue
+            if not short and self.market.forecast(good, HOLD_ROUNDS) > self.market.price(good) * HOLD_GAIN:
+                continue
+            self.draft.sell_good(good, surplus)
+
+    def manage_debt(self) -> None:
+        """Pay back the debt when it has money to spare; borrow to keep
+        building when it's short of money (some bots more than others)."""
+        debt = self.draft.debt
+        if debt > 0 and self.spare_money > 0:
+            amount = min(debt, int(self.spare_money * 0.5))
+            if amount > 0:
+                self.draft.repay(amount)
+            return
+        if self.company.money < self.reserve * 2 and self.rng.random() < BORROW_CHANCE:
+            heritage = self.draft.heritage_of(self.draft.original)
+            want = int(heritage * BORROW_SHARE * self.noise())
+            amount = min(want, self.draft.loan_limit())
+            if amount > 100_000:
+                self.draft.borrow(amount)
+
+    def maybe_hire(self) -> None:
+        """With money to spare, hire workers to build more this turn (their
+        price grows with each one, so only part of the spare money)."""
+        if self.spare_money < HIRE_MIN_SPARE or self.too_busy():
+            return
+        budget = self.spare_money * HIRE_SHARE
+        low, high = 0, self.company.manpower_per_turn * 2
+        while low < high:  # most workers within the budget
+            mid = (low + high + 1) // 2
+            if self.draft.hire_cost(mid) <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        if low >= 10:
+            self.draft.hire(low)
+
+    def construction_backlog(self) -> int:
+        """Manpower still needed by its buildings and upgrades under
+        construction (and the ones ordered this turn)."""
+        built = sum(b.manpower_remaining + b.upgrade_remaining
+                    for p in self.company.plots for b in p.buildings)
+        ordered = sum(getattr(a, "remaining", 0) or 0 for a in self.draft.actions)
+        return built + ordered
+
+    def too_busy(self) -> bool:
+        """Its manpower already has work for a few turns: starting more
+        buildings would only leave them (and the ones before) unfinished."""
+        return self.construction_backlog() > self.company.manpower_per_turn * MAX_BACKLOG_TURNS
 
     def build_best(self) -> bool:
         """Build the best (most profitable for what it costs) building it can."""
+        if self.too_busy():
+            return False
         options = []
         for plot in self.company.plots:
-            for building_type in BUILDINGS.values():
+            for building_type in NORMAL_TYPES:
                 problem = self.draft.build_problem(plot, building_type)
                 if problem and not problem.startswith("Not enough materials"):
                     continue
@@ -178,7 +305,7 @@ class Bot:
         options = []
         for plot in self.company.plots:
             free = self.draft.plot_size(plot) - self.draft.used_space(plot)
-            for building_type in BUILDINGS.values():
+            for building_type in NORMAL_TYPES:
                 if not self.draft.can_build_type(plot, building_type):
                     continue
                 need = building_type.size - free
@@ -200,28 +327,44 @@ class Bot:
                 return False
         return True
 
+    # ---------- Sabotage: against who's winning ----------
+
+    def threat_of(self, company) -> float:
+        """How close a company is to winning (0-1, from the game)."""
+        return self.threats.get(company, 0.0)
+
+    def pick_victim(self, rivals: list):
+        """A rival, chosen at random but weighted by how close it is to
+        winning (x^SABOTAGE_FOCUS): the leader is hit much more than the last."""
+        weights = [max(0.001, self.threat_of(c)) ** SABOTAGE_FOCUS for c in rivals]
+        return self.rng.choices(rivals, weights=weights)[0]
+
+    def desperate(self) -> bool:
+        """Someone else is about to win the game."""
+        me = self.draft.original
+        return any(self.threat_of(c) >= DESPERATE_THREAT for c in self.draft.companies if c is not me)
+
     def maybe_sabotage(self) -> None:
-        """Sometimes, sabotage the most valuable building of the strongest
-        rival (higher levels do it more often)."""
-        if self.spare_money < 1_000_000 or self.rng.random() > 0.015 * self.level:
+        """Sometimes sabotage the most valuable building it can afford of a
+        rival, mostly of whoever is winning (more often when someone is about
+        to win)."""
+        chance = 0.015 * self.level * (3 if self.desperate() else 1)
+        if self.spare_money < 1_000_000 or self.rng.random() > chance:
             return
         me = self.draft.original
-
-        def strength(company):  # rough size of a company: its plots and buildings
-            return sum(plot.price + sum(self.draft.sabotage_cost(b) for b in plot.buildings)
-                       for plot in company.plots)
         rivals = [c for c in self.draft.companies if c is not me and any(p.buildings for p in c.plots)]
         if not rivals:
             return
-        rival = max(rivals, key=strength)
-        targets = [(self.draft.sabotage_cost(b), plot, b) for plot in rival.plots for b in plot.buildings]
+        rival = self.pick_victim(rivals)
+        targets = [(self.draft.sabotage_cost(b), plot, b) for plot in rival.plots for b in plot.buildings
+                   if not b.building_type.is_magnificent]
         affordable = [t for t in targets if t[0] <= self.spare_money * 0.2]
         if affordable:
             _, plot, building = max(affordable, key=lambda t: t[0])
             self.draft.sabotage(rival, plot, building)
 
     def upgrade_best(self) -> None:
-        if self.spare_money < self.reserve:
+        if self.spare_money < self.reserve or self.too_busy():
             return
         options = []
         for plot in self.company.plots:
@@ -251,14 +394,18 @@ class Bot:
             return
         options = []
         for plot in self.draft.for_sale:
-            price = self.company.buy_price(plot.price)
+            price = self.draft.plot_cost(plot)
             if price > self.spare_money:
                 continue
             # The best building it could build there, plus its resources
-            best = max((self.profit_per_turn(plot, t) for t in BUILDINGS.values() if t.size <= plot.size),
+            best = max((self.profit_per_turn(plot, t) for t in NORMAL_TYPES if t.size <= plot.size),
                        default=0)
             resources = sum(self.market.price(r.resource_type.resource.good) * r.amount for r in plot.resources)
-            score = (best * 10 + resources * 0.5) / price * self.noise()
+            # Its workers count too: manpower to build and mine (valued at
+            # what mining pays per manpower point)
+            extra = plots_manpower(self.company.plots + [plot]) - plots_manpower(self.company.plots)
+            workers = extra * MANPOWER_VALUE
+            score = (best * 10 + resources * 0.5 + workers * 10) / price * self.noise()
             options.append((score, plot))
         if options:
             _, plot = max(options, key=lambda o: o[0])
@@ -303,8 +450,9 @@ class Bot:
             price = self.draft.invest_price(company, 1)  # 1%
             if price <= 0:
                 continue
-            profit = sum(max(0.0, self.profit_per_turn(plot, b.building_type, b.level))
-                         for plot in company.plots for b in plot.buildings if not b.under_construction)
+            # Expected profit at the prices of the next rounds: it invests in
+            # the companies that will be profitable
+            profit = self.company_profit(company)
             # Money it'd get each turn per euro invested
             yield_per_euro = profit * DIVIDEND_RATE / 100 / price
             if yield_per_euro > 0.02 / self.level:
@@ -318,6 +466,21 @@ class Bot:
             percent -= 1
         if percent >= 1:
             self.draft.invest(company, percent)
+
+    def company_profit(self, company) -> float:
+        """Expected profit per turn of another company (cached for the turn)."""
+        cache = self.__dict__.setdefault("_company_profit", {})
+        if company not in cache:
+            # Same type and level on the same plot give the same: count once
+            per_kind: dict = {}
+            for plot in company.plots:
+                for b in plot.buildings:
+                    if not b.under_construction:
+                        key = (id(plot), b.building_type, b.level)
+                        if key not in per_kind:
+                            per_kind[key] = max(0.0, self.profit_per_turn(plot, b.building_type, b.level))
+            cache[company] = sum(per_kind.values())
+        return cache[company]
 
     # ---------- Victory by investment ----------
 
@@ -417,3 +580,154 @@ class Bot:
         if percent >= 1:
             self.draft.invest(target, percent)
 
+    # ---------- Magnificent buildings ----------
+
+    def my_magnificent(self):
+        return [b for p in self.company.plots for b in p.buildings
+                if b.building_type.is_magnificent and not b.under_construction]
+
+    def plan_magnificent(self) -> None:
+        """When it's rich enough, choose a magnificent building and save money
+        for it (no other buildings meanwhile); build it when it can pay for
+        it. The goal is kept on the company between turns."""
+        me = self.draft.original
+        goal = me.magnificent_goal
+        if any(b.building_type.is_magnificent and b.under_construction
+               for p in self.company.plots for b in p.buildings):
+            # One at a time, and nothing else is built meanwhile: the
+            # manpower goes to the buildings under construction in order,
+            # and new ones would leave the magnificent one without any
+            self.saving = True
+            return
+        if goal is not None and (self.draft.magnificent_owner(goal) is not None
+                                 or goal not in magnificent.APPEARED):
+            goal = me.magnificent_goal = None  # someone else finished it
+        owned = len(self.my_magnificent())
+        # One away from winning by magnificent: it goes for it at once
+        close = self.magnificent_target and owned >= self.magnificent_target - 1
+        if goal is None:
+            chance = MAGNIFICENT_CLOSE_CHANCE if close else MAGNIFICENT_CHANCE_PER_LEVEL * self.level
+            if self.saving or self.rng.random() > chance:
+                return
+            # Richer than this many times its cost to start saving for one.
+            # With few rounds left it starts earlier (else short games end
+            # before anyone has one), and even earlier when it's close to winning
+            hurry = max(MAGNIFICENT_MIN_PATIENCE, min(1.0, self.rounds_left / MAGNIFICENT_PATIENCE_ROUNDS))
+            ratio = MAGNIFICENT_HERITAGE_RATIO * hurry
+            if close:
+                ratio *= MAGNIFICENT_CLOSE_RATIO
+            heritage = self.draft.heritage_of(me)
+            options = []
+            for building_type in MAGNIFICENT_TYPES:
+                if (building_type not in magnificent.APPEARED
+                        or self.draft.magnificent_owner(building_type) is not None):
+                    continue
+                room = self._room_for(building_type)
+                if room is None:
+                    continue
+                cost = self.draft.missing_materials_cost(building_type) + room[0]
+                if cost * ratio > heritage:
+                    continue
+                value = sum(self.market.price(g) * n for g, n in building_type.outputs)
+                options.append((value / max(1, cost) * self.noise(), building_type))
+            if not options:
+                return
+            goal = me.magnificent_goal = max(options, key=lambda o: o[0])[1]
+        plot = self._plot_for(goal)
+        if plot is None:
+            # Make room first: buy a big enough plot or expand one
+            room = self._room_for(goal)
+            if room is None:
+                me.magnificent_goal = None
+                return
+            cost, how, target = room
+            if cost <= self.company.money - TAKEOVER_KEEP:
+                if how == "buy":
+                    self.draft.buy(target)
+                else:
+                    for _ in range(how):
+                        if self.draft.expand(target):
+                            break
+                plot = self._plot_for(goal)
+            if plot is None:
+                self.saving = True
+                return
+        if self.draft.missing_materials_cost(goal) <= self.company.money - TAKEOVER_KEEP:
+            if self.draft.buy_materials_and_build(plot, goal) is None:
+                me.magnificent_goal = None
+        else:
+            self.saving = True
+
+    def _room_for(self, building_type):
+        """Cheapest way to have space for a building: (0, "here", plot) if a
+        plot already has it, (price, "buy", plot) to buy a market plot or
+        (cost, n, plot) to expand one of its plots n times. None if none."""
+        if self._plot_for(building_type):
+            return (0, 0, self._plot_for(building_type))
+        options = []
+        for plot in self.draft.for_sale:
+            if plot.size >= building_type.size:
+                options.append((self.draft.plot_cost(plot), "buy", plot))
+        for plot in self.company.plots:
+            if not self.draft.can_build_type(plot, building_type):
+                continue
+            need = building_type.size - (self.draft.plot_size(plot) - self.draft.used_space(plot))
+            cost = sum(plot.expansion_cost(self.draft.pending_expansions(plot) + i) for i in range(need))
+            options.append((cost, need, plot))
+        return min(options, key=lambda o: o[0]) if options else None
+
+    def _plot_for(self, building_type):
+        """One of its plots where this building can go now."""
+        for plot in self.company.plots:
+            problem = self.draft.build_problem(plot, building_type)
+            if not problem or problem.startswith("Not enough materials"):
+                return plot
+        return None
+
+    def protect_magnificent(self) -> None:
+        """Buy protection: as much as possible when a sabotage is coming,
+        else a level now and then when it has money to spare."""
+        for building in self.my_magnificent():
+            threatened = bool(building.threats)
+            for _ in range(MAX_PROTECTION):
+                cost = self.draft.protection_cost(building)
+                if cost is None:
+                    break
+                limit = self.company.money - TAKEOVER_KEEP if threatened else self.spare_money / 5
+                if cost > limit or self.draft.protect(building):
+                    break
+                if not threatened:
+                    break
+
+    def maybe_prepare_sabotage(self) -> None:
+        """Prepare the sabotage of a rival's magnificent building, mostly of
+        whoever is winning. When the chance of success is tiny it only does
+        it if it's desperate (someone is about to win) or if what it would
+        steal is worth it."""
+        me = self.draft.original
+        desperate = self.desperate()
+        if self.rng.random() > (0.15 if desperate else 0.02) * self.level:
+            return
+        options = []
+        for rival in self.draft.companies:
+            if rival is me:
+                continue
+            for plot in rival.plots:
+                for building in plot.buildings:
+                    if (not building.building_type.is_magnificent or building.under_construction
+                            or self.draft.preparing(building)):
+                        continue
+                    cost = self.draft.prepare_sabotage_cost(building)
+                    if cost > self.spare_money * (0.6 if desperate else 0.3):
+                        continue
+                    chance = magnificent.sabotage_chance(building.protection, rival.effects.defense)
+                    loot = sum(self.market.price(g) * n for g, n in building.materials_spent())
+                    worth_it = loot * chance - cost > cost * GOOD_SABOTAGE_PROFIT
+                    if chance < HOPELESS_CHANCE and not (desperate or worth_it):
+                        continue
+                    options.append((rival, plot, building))
+        if options:
+            rival = self.pick_victim(list({id(o[0]): o[0] for o in options}.values()))
+            mine = [o for o in options if o[0] is rival]
+            _, plot, building = min(mine, key=lambda o: o[2].protection)
+            self.draft.prepare_sabotage(rival, plot, building)

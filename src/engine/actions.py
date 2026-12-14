@@ -134,3 +134,45 @@ class Sabotage(Action):
         self.building = building
         self.cost = cost
 
+
+
+class PrepareSabotage(Action):
+    """Start preparing the sabotage of a magnificent building of another
+    company. Paid now; it's resolved after some rounds (see
+    engine/magnificent.py), and the owner knows it's coming."""
+
+    def __init__(self, target, plot: Plot, building, cost: int):
+        self.target = target
+        self.plot = plot
+        self.building = building
+        self.cost = cost
+
+
+class ProtectBuilding(Action):
+    """Buy one more protection level for one of your magnificent buildings."""
+
+    def __init__(self, building, cost: int):
+        self.building = building
+        self.cost = cost
+
+
+class HireWorkers(Action):
+    """Pay for extra manpower this turn (see engine/workers.py)."""
+
+    def __init__(self, amount: int, cost: int):
+        self.amount = amount
+        self.cost = cost
+
+
+class TakeLoan(Action):
+    """Borrow money from the bank (see engine/finance.py)."""
+
+    def __init__(self, amount: int):
+        self.amount = amount
+
+
+class RepayLoan(Action):
+    """Pay back part of your debt."""
+
+    def __init__(self, amount: int):
+        self.amount = amount

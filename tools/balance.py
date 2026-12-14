@@ -70,8 +70,12 @@ for b in BUILDINGS.values():
     base_profit = profit(b, 1)
     # The best a plot can do for it: all the features that boost it
     best = sum(f.boost_for(b) for f in FEATURES)
-    line = (f"{b.name:20} {b.size:>4} {round(base_profit):>9,} {round(base_profit / b.size):>7,} "
+    line = (f"{b.name:20.20} {b.size:>4} {round(base_profit):>9,} {round(base_profit / b.size):>7,} "
             f"{payback(build_cost(b), base_profit):>6}")
+    if b.is_magnificent:
+        # Can't be upgraded; its boosts aren't counted in the profit
+        rows.append((1000 + build_cost(b) / base_profit, line + "   (magnificent: no upgrades, + its boosts)"))
+        continue
     for level in range(2, MAX_LEVEL + 1):
         gain = profit(b, level) - profit(b, level - 1)
         line += f" {payback(upgrade_cost(b, level), gain):>6}"

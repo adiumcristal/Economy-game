@@ -60,7 +60,8 @@ def play_one(args: tuple) -> dict:
         setattr(config, name, type(getattr(config, name))(value))
 
     game = Game()
-    result: dict = {"best_controls": 0, "best_lowest": 0, "qualified_round": None}
+    result: dict = {"best_controls": 0, "best_lowest": 0, "qualified_round": None,
+                    "magnificent_rounds": {}}  # {k: first round someone had k magnificent}
 
     class UI:
         def do_task(self, task):
@@ -82,6 +83,9 @@ def play_one(args: tuple) -> dict:
             for c in self.companies:
                 result["best_controls"] = max(result["best_controls"], len(control.controlled[c]))
                 result["best_lowest"] = max(result["best_lowest"], control.lowest_stake(c))
+            most = max(len(self.magnificent_of(c)) for c in self.companies)
+            for k in range(1, most + 1):
+                result["magnificent_rounds"].setdefault(k, self.round)
             if self.investment_since and result["qualified_round"] is None:
                 result["qualified_round"] = self.round
     Game._check_investment_victory = tracked
@@ -129,6 +133,11 @@ def main():
     qualified = [r["qualified_round"] for r in results if r["qualified_round"]]
     print(f"  someone owned enough of everyone in {len(qualified)} games"
           + (f" (first at round {min(qualified)}, median {statistics.median(qualified):.0f})" if qualified else ""))
+    reached = Counter(k for r in results for k in r["magnificent_rounds"])
+    if reached:
+        print("  one company had k magnificent buildings: " + "  ".join(
+            f"{k}: {reached[k]} games (round {statistics.median(r['magnificent_rounds'][k] for r in results if k in r['magnificent_rounds']):.0f})"
+            for k in sorted(reached)))
     print(f"  most companies controlled: median {statistics.median(r['best_controls'] for r in results):.0f} "
           f"of {args.bots - 1}  ·  games with an investor: {sum(r['investors'] > 0 for r in results)}")
 

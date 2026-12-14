@@ -7,7 +7,8 @@ handed to Game when the turn ends.
 
 from engine.actions import (Action, BuyPlot, SellPlot, BuildBuilding, BuyGood, SellGood, InvestIn,
                             SellShares, BuyBackShares, UpgradeBuilding, SetBuildingOptions,
-                            MineResource, ExpandPlot, Sabotage)
+                            MineResource, ExpandPlot, Sabotage, PrepareSabotage, ProtectBuilding,
+                            HireWorkers, TakeLoan, RepayLoan)
 from engine.sabotage import SABOTAGE_CHANCE, sabotage_cost, sabotage_loot
 from engine.buildings import REQUIRED, ToolsList
 import math
@@ -17,9 +18,12 @@ from engine.buildings import round_half_up
 from engine.buildings import BuildingType, GoodsList
 from engine.companies import Company, own_heritage
 from engine.control import Control, fair_price, TAKEOVER_PREMIUM
+from engine import magnificent
+from engine.workers import hiring_cost
+from engine import finance
 from engine.goods import GameGoodType
 from engine.market import Market, Listing
-from engine.plots import Plot
+from engine.plots import Plot, price_for_owner
 
 
 def _contains(plots: list[Plot], plot: Plot) -> bool:
@@ -69,7 +73,7 @@ class TurnDraft:
         Buying back a plot sold this turn just undoes that sale."""
         if self.is_pending_sale(plot):
             return self.cancel(plot)
-        if self.company.money <= self.company.buy_price(plot.price):
+        if self.company.money <= self.plot_cost(plot):
             return False
         self.actions.append(BuyPlot(plot))
         self._rebuild()
@@ -81,12 +85,31 @@ class TurnDraft:
         Buildings ordered this turn on it are cancelled too."""
         if len(self.company.plots) <= 1:
             return False
+        if self.has_magnificent(plot):
+            return False
         without_builds = [a for a in self.actions
                           if not (isinstance(a, BuildBuilding) and a.plot is plot)]
         if self.is_pending_buy(plot):
             return self._try([a for a in without_builds
                               if not (isinstance(a, BuyPlot) and a.plot is plot)])
         return self._try(without_builds + [SellPlot(plot)])
+
+    def plot_cost(self, plot: Plot) -> int:
+        """What buying this plot costs you now: dearer the more plots you have
+        (counting this turn's purchases and sales), see price_for_owner."""
+        return self.company.buy_price(price_for_owner(plot, len(self.company.plots)))
+
+    def _plots_cost(self) -> int:
+        """Money spent on this turn's plot purchases, in order (each one
+        counts the plots you had at that moment, like the game does)."""
+        owned, total = len(self.original.plots), 0
+        for a in self.actions:
+            if isinstance(a, BuyPlot):
+                total += self.company.buy_price(price_for_owner(a.plot, owned))
+                owned += 1
+            elif isinstance(a, SellPlot):
+                owned -= 1
+        return total
 
     def cancel(self, plot: Plot) -> bool:
         """Undo the pending purchase or sale of this plot.
@@ -158,12 +181,88 @@ class TurnDraft:
         """Order a sabotage (resolved at the end of the turn)."""
         if target is self.original:
             return "You can't sabotage yourself."
+        if building.building_type.is_magnificent:
+            return "A magnificent building can't be sabotaged at once: prepare a sabotage."
         if self.pending_sabotage(building):
             return "You're already sabotaging it this turn."
         cost = self.sabotage_cost(building)
         if cost > self.company.money:
             return "You don't have enough money."
         self.actions.append(Sabotage(target, plot, building, cost))
+        self._rebuild()
+        return None
+
+    # ---------- Magnificent buildings (see engine/magnificent.py) ----------
+
+    def magnificent_owner(self, building_type: BuildingType) -> Company | None:
+        """The company that finished this magnificent building, or None."""
+        for company in self.companies or [self.original]:
+            for plot in company.plots:
+                if any(b.building_type is building_type and not b.under_construction for b in plot.buildings):
+                    return company
+        return None
+
+    def magnificent_builders(self, building_type: BuildingType) -> list[Company]:
+        """Companies building it right now (under construction)."""
+        return [c for c in (self.companies or [self.original])
+                if any(b.building_type is building_type and b.under_construction
+                       for p in c.plots for b in p.buildings)]
+
+    @staticmethod
+    def has_magnificent(plot: Plot) -> bool:
+        return any(b.building_type.is_magnificent for b in plot.buildings)
+
+    def protection_level(self, building: Building) -> int:
+        """Protection of one of your magnificent buildings, with this turn's purchases."""
+        return building.protection + sum(1 for a in self.actions
+                                         if isinstance(a, ProtectBuilding) and a.building is building)
+
+    def protection_cost(self, building: Building) -> int | None:
+        """What the next protection level costs (None at the maximum)."""
+        return magnificent.protection_cost(self.goods_market, building.building_type,
+                                           self.protection_level(building))
+
+    def protect(self, building: Building) -> str | None:
+        """Buy one more protection level. None if it worked, else the reason."""
+        if not building.building_type.is_magnificent or self.plot_of(building) is None:
+            return "Only your magnificent buildings can be protected."
+        cost = self.protection_cost(building)
+        if cost is None:
+            return "It already has the maximum protection."
+        if cost > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(ProtectBuilding(building, cost))
+        self._rebuild()
+        return None
+
+    def prepare_sabotage_cost(self, building: Building) -> int:
+        return magnificent.sabotage_cost(self.goods_market, building.building_type)
+
+    def pending_prepare(self, building: Building) -> PrepareSabotage | None:
+        for a in self.actions:
+            if isinstance(a, PrepareSabotage) and a.building is building:
+                return a
+        return None
+
+    def preparing(self, building: Building) -> bool:
+        """You're already preparing a sabotage of it (this or earlier turns)."""
+        return self.pending_prepare(building) is not None or any(
+            t.saboteur is self.original for t in building.threats)
+
+    def prepare_sabotage(self, target: Company, plot: Plot, building: Building) -> str | None:
+        """Start preparing the sabotage of a magnificent building."""
+        if target is self.original:
+            return "You can't sabotage yourself."
+        if not building.building_type.is_magnificent:
+            return "Only magnificent buildings need a prepared sabotage."
+        if building.under_construction:
+            return "It isn't finished yet."
+        if self.preparing(building):
+            return "You're already preparing a sabotage of it."
+        cost = self.prepare_sabotage_cost(building)
+        if cost > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(PrepareSabotage(target, plot, building, cost))
         self._rebuild()
         return None
 
@@ -237,9 +336,64 @@ class TurnDraft:
     def manpower_left(self) -> int:
         """Manpower still available this turn: the turn's total minus what
         buildings, upgrades and mining use."""
-        return self.company.manpower - sum(
+        return self.company.manpower + self.hired - sum(
             a.manpower for a in self.actions if isinstance(a, (BuildBuilding, UpgradeBuilding, MineResource))
         )
+
+    # ---------- Bank loans (see engine/finance.py) ----------
+
+    @property
+    def debt(self) -> int:
+        """Your debt counting this turn's loans and repayments."""
+        return (self.original.debt + sum(a.amount for a in self.actions if isinstance(a, TakeLoan))
+                - sum(a.amount for a in self.actions if isinstance(a, RepayLoan)))
+
+    def loan_limit(self) -> int:
+        """How much more you can borrow now."""
+        own = self.heritage_of(self.original) + self.debt  # what you own, without the debt
+        return max(0, int(own * finance.LOAN_SHARE) - self.debt)
+
+    def borrow(self, amount: int) -> str | None:
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if amount > self.loan_limit():
+            return f"The bank lends you at most {self.loan_limit():,} € more.".replace(",", " ")
+        self.actions.append(TakeLoan(amount))
+        self._rebuild()
+        return None
+
+    def repay(self, amount: int) -> str | None:
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        if amount > self.debt:
+            return "That's more than you owe."
+        if amount > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(RepayLoan(amount))
+        self._rebuild()
+        return None
+
+    # ---------- Hiring workers (see engine/workers.py) ----------
+
+    @property
+    def hired(self) -> int:
+        """Workers hired this turn."""
+        return sum(a.amount for a in self.actions if isinstance(a, HireWorkers))
+
+    def hire_cost(self, amount: int) -> int:
+        """What hiring `amount` more workers costs now."""
+        return hiring_cost(self.hired, amount, self.company.manpower_per_turn)
+
+    def hire(self, amount: int) -> str | None:
+        """Hire workers for this turn. None if it worked, else the reason."""
+        if amount <= 0:
+            return "The amount must be 1 or more."
+        cost = self.hire_cost(amount)
+        if cost > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(HireWorkers(amount, cost))
+        self._rebuild()
+        return None
 
     # ---------- Mining ----------
 
@@ -296,6 +450,17 @@ class TurnDraft:
         """Why this building can't be built here, or None if it can."""
         if not self.can_build_type(plot, building_type):
             return f"There's already a {building_type.name} on this plot."
+        if building_type.is_magnificent:
+            if building_type not in magnificent.APPEARED:
+                when = magnificent.appears_in(building_type)
+                return (f"It appears in round {when}." if when is not None
+                        else "It isn't in this game.")
+            owner = self.magnificent_owner(building_type)
+            if owner is not None:
+                return f"{owner.name} already built it: there's only one in the game."
+            if self.original in self.magnificent_builders(building_type) or any(
+                    a.building_type is building_type for a in self.actions if isinstance(a, BuildBuilding)):
+                return "You're already building it."
         if self.used_space(plot) + building_type.size > self.plot_size(plot):
             return "There isn't enough space on this plot."
         missing = self.missing_materials(building_type)
@@ -388,6 +553,8 @@ class TurnDraft:
             return "It's still under construction."
         if building.upgrading or self.pending_upgrade(building):
             return "It's already being upgraded."
+        if building.building_type.is_magnificent:
+            return "Magnificent buildings can't be upgraded."
         if not building.can_upgrade:
             return "It's already at the maximum level."
         missing = self.missing_materials(self.upgrade_type(building))
@@ -440,7 +607,7 @@ class TurnDraft:
     def boost(self, plot: Plot, building_type: BuildingType) -> float:
         """Production bonus of a building type on a plot: the plot's features
         plus the company's own bonus (bots)."""
-        return plot.boost_for(building_type) + self.company.production_bonus
+        return plot.boost_for(building_type) + self.company.production_boost(building_type)
 
     # ---------- Expected income ----------
 
@@ -585,6 +752,14 @@ class TurnDraft:
     def heritage_of(self, company: Company) -> int:
         """Heritage without shares (what share prices are based on). Yours and
         other companies' money include this turn's changes."""
+        # Cached until the next action (it's slow: every building's materials)
+        key = (id(company), len(self.actions))
+        cache = self.__dict__.setdefault("_heritage_cache", {})
+        if key not in cache:
+            cache[key] = self._heritage_of(company)
+        return cache[key]
+
+    def _heritage_of(self, company: Company) -> int:
         if company is self.original:
             return sum(own_heritage(self.company, self.goods_market).values())
         return sum(own_heritage(company, self.goods_market, self.money_of(company)).values())
@@ -708,7 +883,7 @@ class TurnDraft:
 
         self.company.money = (
             self.original.money
-            - sum(self.company.buy_price(p.price) for p in bought)
+            - self._plots_cost()
             + sum(self.company.sell_price(p.price) for p in sold)
             # Goods: purchases are paid now; sales are paid later (when
             # someone buys them), so they don't add money here
@@ -718,7 +893,11 @@ class TurnDraft:
             + sum(a.price for a in self.actions if isinstance(a, SellShares))
             - sum(a.price for a in self.actions if isinstance(a, BuyBackShares))
             # Expansions and sabotages are paid now
-            - sum(a.cost for a in self.actions if isinstance(a, (ExpandPlot, Sabotage)))
+            - sum(a.cost for a in self.actions
+                  if isinstance(a, (ExpandPlot, Sabotage, PrepareSabotage, ProtectBuilding, HireWorkers)))
+            # Loans
+            + sum(a.amount for a in self.actions if isinstance(a, TakeLoan))
+            - sum(a.amount for a in self.actions if isinstance(a, RepayLoan))
         )
         self.company.plots[:] = (
             [p for p in self.original.plots if not _contains(sold, p)] + bought
@@ -753,7 +932,7 @@ class TurnDraft:
         # manpower, would break a building already ordered
         manpower_used = sum(a.manpower for a in self.actions
                             if isinstance(a, (BuildBuilding, UpgradeBuilding, MineResource)))
-        if manpower_used > self.company.manpower:
+        if manpower_used > self.company.manpower + self.hired:
             self._valid = False
         # Tools used this turn must still be owned (e.g. selling or cancelling
         # the purchase of a drill that was already used is refused)

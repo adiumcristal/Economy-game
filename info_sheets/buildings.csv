@@ -1,19 +1,27 @@
-Name,Materials,Tools,Manpower,Inputs,Outputs,Size
-Crops,"[(WOOD, 19), (ROCK, 19)]",,240,,"[(FOOD, 8)]",3
-Mine,"[(WOOD, 8)]","[(DRILL, 0.5)]",410,,"[(ROCK, 6)]",5
-Steel Factory,"[(WOOD, 22), (ROCK, 29)]",,1100,"[(IRON, 4)]","[(STEEL, 4)]",7
-Sawmill,"[(WOOD, 19), (ROCK, 10)]",,390,"[(WOOD, 2)]","[(PLANKS, 4)]",4
-Farm,"[(WOOD, 30)]",,300,,"[(WHEAT, 14)]",5
-Bakery,"[(PLANKS, 15), (ROCK, 15)]",,330,"[(WHEAT, 6)]","[(BREAD, 8)]",3
-Ranch,"[(PLANKS, 29)]",,390,"[(FOOD, 4)]","[(MEAT, 4), (LEATHER, 2)]",6
-Fishery,"[(PLANKS, 18)]",,230,,"[(FISH, 8)]",3
-Coal Mine,"[(PLANKS, 16), (ROCK, 8)]","[(DRILL, 0.5)]",590,,"[(COAL, 8)]",5
-Glassworks,"[(ROCK, 23), (STEEL, 4)]",,780,"[(SAND, 6), (COAL, 2)]","[(GLASS, 6)]",5
-Tailor,"[(PLANKS, 15)]",,380,"[(LEATHER, 4)]","[(CLOTHES, 2)]",3
-Carpenter,"[(PLANKS, 21), (STEEL, 4)]",,420,"[(PLANKS, 6)]","[(FURNITURE, 2)]",4
-Jeweler,"[(STEEL, 7), (GLASS, 7)]","[(DRILL, 0.5)]",830,"[(GOLD, 2), (DIAMOND, 2)]","[(JEWELRY, 2)]",3
-Tool Factory,"[(STEEL, 14), (PLANKS, 14)]",,1040,"[(STEEL, 4), (COAL, 2)]","[(DRILL, 2)]",6
-Vertical Farm,"[(STEEL, 8), (GLASS, 16)]",,780,,"[(FOOD, 14)]",2
-Electronics Factory,"[(STEEL, 15), (GLASS, 15), (COPPER, 20)]",,1240,"[(COPPER, 4), (GOLD, 1), (GLASS, 2)]","[(ELECTRONICS, 2)]",2
-Pharma Lab,"[(GLASS, 17), (STEEL, 8)]",,840,"[(SAND, 4), (COAL, 2), (WHEAT, 6)]","[(MEDICINE, 4)]",2
-Watchmaker,"[(STEEL, 7), (GLASS, 7), (GOLD, 3)]",,670,"[(GOLD, 1), (STEEL, 1), (GLASS, 1)]","[(WATCHES, 2)]",1
+Name,Materials,Tools,Manpower,Inputs,Outputs,Size,Category
+Crops,"[(WOOD, 19), (ROCK, 19)]",,240,,"[(FOOD, 8)]",3,PRIMARY
+Mine,"[(WOOD, 8)]","[(DRILL, 0.5)]",410,,"[(ROCK, 6)]",5,PRIMARY
+Steel Factory,"[(WOOD, 22), (ROCK, 29)]",,1100,"[(IRON, 4)]","[(STEEL, 4)]",7,SECONDARY
+Sawmill,"[(WOOD, 19), (ROCK, 10)]",,390,"[(WOOD, 2)]","[(PLANKS, 4)]",4,SECONDARY
+Farm,"[(WOOD, 30)]",,300,,"[(WHEAT, 14)]",5,PRIMARY
+Bakery,"[(PLANKS, 15), (ROCK, 15)]",,330,"[(WHEAT, 6)]","[(BREAD, 8)]",3,TERTIARY
+Ranch,"[(PLANKS, 29)]",,390,"[(FOOD, 4)]","[(MEAT, 4), (LEATHER, 2)]",6,TERTIARY
+Fishery,"[(PLANKS, 18)]",,230,,"[(FISH, 8)]",3,PRIMARY
+Coal Mine,"[(PLANKS, 16), (ROCK, 8)]","[(DRILL, 0.5)]",590,,"[(COAL, 8)]",5,PRIMARY
+Glassworks,"[(ROCK, 23), (STEEL, 4)]",,780,"[(SAND, 6), (COAL, 2)]","[(GLASS, 6)]",5,SECONDARY
+Tailor,"[(PLANKS, 15)]",,380,"[(LEATHER, 4)]","[(CLOTHES, 2)]",3,TERTIARY
+Carpenter,"[(PLANKS, 21), (STEEL, 4)]",,420,"[(PLANKS, 6)]","[(FURNITURE, 2)]",4,TERTIARY
+Jeweler,"[(STEEL, 7), (GLASS, 7)]","[(DRILL, 0.5)]",830,"[(GOLD, 2), (DIAMOND, 2)]","[(JEWELRY, 2)]",3,TERTIARY
+Tool Factory,"[(STEEL, 14), (PLANKS, 14)]",,1040,"[(STEEL, 4), (COAL, 2)]","[(DRILL, 2)]",6,SECONDARY
+Vertical Farm,"[(STEEL, 8), (GLASS, 16)]",,780,,"[(FOOD, 14)]",2,PRIMARY
+Electronics Factory,"[(STEEL, 15), (GLASS, 15), (COPPER, 20)]",,1240,"[(COPPER, 4), (GOLD, 1), (GLASS, 2)]","[(ELECTRONICS, 2)]",2,TERTIARY
+Pharma Lab,"[(GLASS, 17), (STEEL, 8)]",,840,"[(SAND, 4), (COAL, 2), (WHEAT, 6)]","[(MEDICINE, 4)]",2,TERTIARY
+Watchmaker,"[(STEEL, 7), (GLASS, 7), (GOLD, 3)]",,670,"[(GOLD, 1), (STEEL, 1), (GLASS, 1)]","[(WATCHES, 2)]",1,TERTIARY
+Space Launch Center,"[(STEEL, 500), (GLASS, 300), (ELECTRONICS, 120), (COPPER, 600)]","[(DRILL, 0.5)]",3000,,"[(ELECTRONICS, 10)]",14,MAGNIFICENT
+Grand Dam,"[(ROCK, 2500), (STEEL, 400), (IRON, 1000)]",,3500,,"[(IRON, 40), (FISH, 60), (FOOD, 60)]",16,MAGNIFICENT
+World Stock Exchange,"[(GOLD, 200), (GLASS, 400), (STEEL, 300), (FURNITURE, 100)]",,2500,,"[(GOLD, 8), (JEWELRY, 2)]",8,MAGNIFICENT
+Royal Botanical Gardens,"[(PLANKS, 1200), (GLASS, 600), (MEDICINE, 300)]",,2200,,"[(FOOD, 100), (WHEAT, 100), (MEDICINE, 8)]",15,MAGNIFICENT
+Grand Bazaar,"[(PLANKS, 1000), (CLOTHES, 200), (FURNITURE, 150), (ROCK, 800)]",,2400,,"[(CLOTHES, 10), (FURNITURE, 6)]",12,MAGNIFICENT
+Inter-Ocean Canal,"[(ROCK, 3000), (STEEL, 500), (DRILL, 20)]","[(DRILL, INF)]",4000,,"[(FISH, 120), (STEEL, 12)]",18,MAGNIFICENT
+Iron Citadel,"[(STEEL, 800), (ROCK, 1500), (IRON, 500)]",,3000,,"[(STEEL, 16), (DRILL, 3)]",12,MAGNIFICENT
+Global Research Institute,"[(ELECTRONICS, 150), (MEDICINE, 400), (GLASS, 600), (GOLD, 60)]",,3000,,"[(MEDICINE, 20), (ELECTRONICS, 4)]",10,MAGNIFICENT

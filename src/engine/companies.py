@@ -2,9 +2,9 @@ from engine.plots import Plot
 from engine.goods import GameGoodType
 from enum import Enum, auto
 
-# With 100% of a company you get this part of its profit (25%). It's low
-# on purpose: the company always keeps most of what it earns
-DIVIDEND_RATE = 0.25
+# With 100% of a company you get this part of its profit (45%), so buying
+# shares is a way to earn money, not only to take control.
+DIVIDEND_RATE = 0.45
 
 
 class CompanyType(Enum):
@@ -33,7 +33,8 @@ class Company:
         self.type:CompanyType = type
         # Manpower available each turn to build. It doesn't carry over:
         # every turn starts with the full amount again
-        self.manpower_per_turn: int = 100
+        # (every plot gives some, plus its magnificent buildings: see
+        # manpower_per_turn)
         # Manpower available in the current turn: the turn's total minus what
         # buildings under construction took automatically (set by Game)
         self.manpower: int = self.manpower_per_turn
@@ -54,9 +55,13 @@ class Company:
         # Goods the company owns: {good: amount}. A good that isn't in the
         # dict is the same as having 0 of it.
         self.inventory: dict[GameGoodType, int] = dict(inventory) if inventory else {}
+        # Money owed to the bank (see engine/finance.py)
+        self.debt: int = 0
         # Bots only: how it plays. "investor" bots try to win by investment
         # (taking control of the other companies, see engine/control.py)
         self.strategy: str = ""
+        # Bots only: magnificent building it's saving money for (or None)
+        self.magnificent_goal = None
 
     @property
     def money(self) -> int:
@@ -89,21 +94,44 @@ class Company:
         can still be compared with `is` against the game's plots."""
         new_company = Company(name=self.name, type=self.type, money=self.money, plots=list(self.plots),
                               inventory=self.inventory)  # Company() makes its own copy of the dict
-        new_company.manpower_per_turn = self.manpower_per_turn
         new_company.manpower = self.manpower
         new_company.production_bonus = self.production_bonus
         new_company.buy_discount = self.buy_discount
         new_company.sell_bonus = self.sell_bonus
         new_company.strategy = self.strategy
+        new_company.debt = self.debt
+        new_company.magnificent_goal = self.magnificent_goal
         return new_company
+
+    @property
+    def effects(self):
+        """Boosts of its finished magnificent buildings (engine/magnificent.py)."""
+        from engine.magnificent import effects_of
+        return effects_of(self)
+
+    @property
+    def manpower_per_turn(self) -> int:
+        """Each of its plots gives some manpower (see Plot.manpower; each
+        extra plot less, see plots_manpower), and magnificent buildings can
+        give more."""
+        from engine.plots import plots_manpower
+        return plots_manpower(self.plots) + self.effects.manpower
+
+    def production_boost(self, building_type) -> float:
+        """Its own production bonus for a type of building: bots' level,
+        magnificent buildings and economies of scale (the plot's features
+        are added apart)."""
+        from engine.finance import scale_bonus
+        return (self.production_bonus + self.effects.production_for(building_type.category)
+                + scale_bonus(self, building_type))
 
     def buy_price(self, price: int) -> int:
         """What this company really pays for something that costs `price`."""
-        return round(price * (1 - self.buy_discount))
+        return round(price * (1 - self.buy_discount - self.effects.buy))
 
     def sell_price(self, price: int) -> int:
         """What this company really gets for something sold at `price`."""
-        return round(price * (1 + self.sell_bonus))
+        return round(price * (1 + self.sell_bonus + self.effects.sell))
 
     def amount_of(self, good: GameGoodType) -> int:
         """How many units of a good the company has (0 if none)."""
@@ -129,4 +157,5 @@ def own_heritage(company: Company, market, money: int | None = None) -> dict[str
         "plots": sum(plot.price for plot in company.plots),
         "buildings": buildings,
         "goods": sum(market.price(g) * n for g, n in company.inventory.items()),
+        "debt": -company.debt,
     }

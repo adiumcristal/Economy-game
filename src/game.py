@@ -10,13 +10,17 @@ from engine.actions import *
 from engine.companies import *
 
 from engine.resources import GameResourceTypes, Resource
-from engine.buildings import Building, GameBuildingTypes, round_half_up, upgrade_type
+from engine.buildings import Building, GameBuildingTypes, round_half_up, upgrade_type, apply_cost_factors, set_scale
 from engine.market import Market
 from engine.sabotage import SABOTAGE_CHANCE, sabotage_loot
 from bot import Bot, set_bot_advantages
 from engine.control import Control
+from engine.plots import price_for_owner
+from engine import magnificent, finance
+from engine.magnificent import Threat
 from ui.turn_draft import TurnDraft
 
+import math
 import random
 
 if TYPE_CHECKING:
@@ -33,20 +37,28 @@ class GameConfig:
     # Debug options (create game screen)
     debug_control_bots: bool = False      # you play the bots' turns
     debug_show_inventories: bool = False  # see other companies' goods
+    debug_player_money: int = 0           # players' starting money (0 = starting_money)
     # Length of the game: when this many rounds are over, the company with
     # the highest heritage wins (victory by heritage)
     max_rounds: int = 500
     # Victory by wealth: the first company whose heritage reaches this wins
-    # (0 = off). Default: a bit more than what the best level 3 bot reaches
-    # in a 500 rounds game (about 1 900 M on average, between 1 750 and
-    # 2 000 M in simulations), so it's a victory for whoever plays better
-    # than that and gets there first
-    wealth_target: int = 2_500_000_000
+    # (0 = off). Default: about what the best level 3 bot usually
+    # has after 500 rounds (about 77 000 M in simulations), so it's a victory
+    # for whoever plays better than that and gets there first
+    wealth_target: int = 90_000_000_000
     # Victory by investment: own at least this percent of every other company
     # (counting the shares of the companies you control, see
     # engine/control.py) for investment_rounds rounds in a row. 0 = off
     investment_percent: int = 50
-    investment_rounds: int = 40
+    investment_rounds: int = 150
+    # Victory by magnificent buildings: the first company that owns this
+    # many finished magnificent buildings wins. 0 = off
+    magnificent_target: int = 4
+    # Magnificent buildings in this game, by name (None = all of them)
+    magnificent_enabled: list | None = None
+    # Cheaper buildings (short games): every building costs less, magnificent
+    # ones much less (see CHEAP_FACTORS)
+    cheaper_buildings: bool = False
 
 
 # Game length presets (create game screen): the rounds and the victory
@@ -54,21 +66,35 @@ class GameConfig:
 # in proportion: the economy grows faster and faster, so the targets were
 # measured with bots (tools/simulate.py --preset N). To add a preset (e.g.
 # 750 or 1000 rounds), add a line and tune it with that tool.
-# Measured with 7 level 3 bots (wealth target: about 1.3-1.5 times the
-# heritage of the usual winner; investment: won in about a third of the games
-# or less, a bit more often in shorter games):
-#   100 rounds: investment wins 36% · 250: 30% · 500: 25%
+# Measured with 7 level 3 bots, 20 games each (tools/simulate.py), how the
+# games end (± 10 points):
+#   100 rounds (cheaper buildings): magnificent 35%, investment 25%, heritage 20%, wealth 20%
+#   250 rounds: wealth ~30%, investment 30%, magnificent 25%, heritage 10%
+#   500 rounds: magnificent 45%, investment 35%, heritage 10%, wealth 10%
+# The wealth target is about what the usual leader has at the end.
 PRESETS: dict[int, dict[str, int]] = {
-    100: {"wealth_target": 100_000_000, "investment_rounds": 18},
-    250: {"wealth_target": 600_000_000, "investment_rounds": 32},
-    500: {"wealth_target": 2_500_000_000, "investment_rounds": 40},
+    100: {"wealth_target": 450_000_000, "investment_rounds": 20, "magnificent_target": 3,
+          "cheaper_buildings": True},
+    250: {"wealth_target": 16_000_000_000, "investment_rounds": 75, "magnificent_target": 4,
+          "cheaper_buildings": False},
+    500: {"wealth_target": 90_000_000_000, "investment_rounds": 150, "magnificent_target": 4,
+          "cheaper_buildings": False},
 }
 DEFAULT_PRESET = 500
+
+# Cheaper buildings: what normal and magnificent buildings cost (materials
+# and manpower), as a part of their normal cost
+CHEAP_FACTORS = {"normal": 0.9, "magnificent": 0.75}
+
+
+def format_short_money(amount: float) -> str:
+    """1 234 567 890 -> "1 235 M" """
+    return f"{amount / 1e6:,.0f} M".replace(",", " ")
 
 
 def preset_config(rounds: int, **fields) -> "GameConfig":
     """A GameConfig with the rounds and victory conditions of a preset."""
-    return GameConfig(max_rounds=rounds, **PRESETS[rounds], **fields)
+    return GameConfig(max_rounds=rounds, **{**PRESETS[rounds], **fields})
 
 
 @dataclass
@@ -81,6 +107,8 @@ class VictoryStanding:
     target: int = 0                      # score that wins right away (0 = none)
     status: str = ""                     # e.g. "120 rounds left"
     details: dict = field(default_factory=dict)  # {company: extra line}
+    progress: dict = field(default_factory=dict)  # {company: % towards the target}, if not score/target
+    unit: str = "money"                  # what the scores are: "money" (€) or a count ("buildings")
 
 
 @dataclass
@@ -191,6 +219,11 @@ class Game:
         if game_config is None:
             game_config = GameConfig()
         self.game_config = game_config
+        # Building costs of this game (they're shared: set them every game)
+        if game_config.cheaper_buildings:
+            apply_cost_factors(CHEAP_FACTORS["normal"], CHEAP_FACTORS["magnificent"])
+        else:
+            apply_cost_factors()
 
         company_names = game_ui.do_task(AskCompanyNames(player_amount))
 
@@ -206,7 +239,8 @@ class Game:
             starting_plot = self._starting_plot(f"{name}'s fields")
             # Every player starts with a Crops building on their first plot (bots too, below)
             starting_plot.buildings.append(Building(GameBuildingTypes.CROPS.building))
-            self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=self.game_config.starting_money, plots=[starting_plot]))
+            money = self.game_config.debug_player_money or self.game_config.starting_money
+            self.companies.append(Company(name=name, type=CompanyType.PLAYER, money=money, plots=[starting_plot]))
         for bot in range(bot_amount):
             new_company_name = random.choice(self.COMPANY_NAMES)
             new_company_suffix = random.choice(self.COMPANY_SUFFIXES)
@@ -239,9 +273,12 @@ class Game:
         self.turn = 0
         self.total_turns = 0
         self.next_plot_turn = self._roll_next_plot_turn()
+        self._setup_magnificent()
         # Victory by investment: round when each company started owning
         # enough of everyone (see _check_investment_victory)
         self.investment_since: dict[Company, int] = {}
+        # Heritage everyone starts with: 0% of the way to the wealth target
+        self.starting_heritage = min(self.heritage(c)["total"] for c in self.companies)
 
         # The game ends when the last round is over, or when someone wins
         # earlier (e.g. by wealth, checked after every turn): see _end_game
@@ -253,6 +290,8 @@ class Game:
             self.turn = self.total_turns % len(self.companies)
             # Every NEW_PLOT_TURNS turns (random, counted in turns, not
             # rounds) a new plot goes on sale
+            if self.turn == 0:
+                self._unlock_magnificent()
             if self.total_turns >= self.next_plot_turn:
                 self._add_market_plot()
                 self.next_plot_turn = self._roll_next_plot_turn()
@@ -342,12 +381,32 @@ class Game:
         target = self.game_config.wealth_target
         if target:
             standings.append(VictoryStanding(
-                "Wealth", "The first company whose heritage reaches the target wins at once.",
-                by_heritage, target=target))
+                "Wealth", "The first company whose heritage reaches the target wins at once. "
+                          "The % is logarithmic: doubling your heritage always adds the same.",
+                by_heritage, target=target,
+                progress={c: self.wealth_progress(h) for c, h in by_heritage}))
         percent = self.game_config.investment_percent
         if percent:
             standings.append(self._investment_standing(percent))
+        if self.game_config.magnificent_target:
+            standings.append(self._magnificent_standing(self.game_config.magnificent_target))
         return standings
+
+    def _magnificent_standing(self, target: int) -> VictoryStanding:
+        """Who has more magnificent buildings (and which ones)."""
+        owned = {c: self.magnificent_of(c) for c in self.companies}
+        building = {c: [b for p in c.plots for b in p.buildings
+                        if b.building_type.is_magnificent and b.under_construction] for c in self.companies}
+        ranking = sorted(self.companies, key=lambda c: (len(owned[c]), len(building[c])), reverse=True)
+        details = {}
+        for c in self.companies:
+            parts = [", ".join(b.building_type.name for b in owned[c]) or "None yet"]
+            if building[c]:
+                parts.append("building: " + ", ".join(b.building_type.name for b in building[c]))
+            details[c] = "  ·  ".join(parts)
+        return VictoryStanding(
+            "Magnificent", f"The first company with {target} finished magnificent buildings wins at once.",
+            [(c, len(owned[c])) for c in ranking], target=target, details=details, unit="buildings")
 
     def _investment_standing(self, percent: int) -> VictoryStanding:
         """Who has more invested (the value of its shares) and, if someone
@@ -401,10 +460,59 @@ class Game:
                 del self.investment_since[company]
                 self.history.append(HistoryEvent(
                     self.round, f"{company.name} no longer owns {percent}% of every company"))
+        # Won as soon as the last round needed is over (checked with the round
+        # the next turn is in), so it never shows "0 rounds left"
+        next_round = (self.total_turns + 1) // len(self.companies) + 1
         winners = [c for c, since in self.investment_since.items()
-                   if self.round - since >= self.game_config.investment_rounds]
+                   if next_round - since >= self.game_config.investment_rounds]
         if winners:
             self._end_game("investment", winners[0])
+
+    def _round_threats(self) -> dict:
+        """threats(), computed once per round (it's slow: every heritage)."""
+        if getattr(self, "_threats_round", None) != self.round:
+            self._threats_round = self.round
+            self._threats_cache = self.threats()
+        return self._threats_cache
+
+    def threats(self) -> dict:
+        """How close each company is to winning (0-1), by its best victory:
+        heritage (compared with the richest, more as the end comes), wealth
+        (log %), investment (lowest stake / percent needed) or magnificent
+        (owned / needed). Bots sabotage mostly the ones closest to winning."""
+        cfg = self.game_config
+        heritage = {c: self.heritage(c)["total"] for c in self.companies}
+        richest = max(heritage.values()) or 1
+        control = self.control() if cfg.investment_percent else None
+        progress = min(1.0, self.round / cfg.max_rounds)
+        result = {}
+        for c in self.companies:
+            scores = [heritage[c] / richest * (0.5 + 0.5 * progress)]
+            if cfg.wealth_target:
+                scores.append(self.wealth_progress(heritage[c]) / 100)
+            if control is not None:
+                scores.append(1.0 if c in self.investment_since
+                              else min(1.0, control.lowest_stake(c) / cfg.investment_percent))
+            if cfg.magnificent_target:
+                scores.append(min(1.0, len(self.magnificent_of(c)) / cfg.magnificent_target))
+            result[c] = max(scores)
+        return result
+
+    def magnificent_of(self, company: Company) -> list:
+        """Its finished magnificent buildings."""
+        return [b for p in company.plots for b in p.buildings
+                if b.building_type.is_magnificent and not b.under_construction]
+
+    def _check_magnificent_victory(self):
+        """After every turn: owning magnificent_target finished magnificent
+        buildings wins."""
+        target = self.game_config.magnificent_target
+        if not target or not self.playing:
+            return
+        target = min(target, len(magnificent.SCHEDULE)) or target  # not more than the game has
+        winners = [c for c in self.companies if len(self.magnificent_of(c)) >= target]
+        if winners:
+            self._end_game("magnificent", winners[0])
 
     def investment_rounds_left(self, company: Company) -> int | None:
         """Rounds `company` still has to keep its shares to win by
@@ -412,7 +520,20 @@ class Game:
         since = self.investment_since.get(company)
         if since is None:
             return None
-        return max(0, self.game_config.investment_rounds - (self.round - since))
+        return max(1, self.game_config.investment_rounds - (self.round - since))
+
+    def wealth_progress(self, heritage: int) -> int:
+        """How far a heritage is towards the wealth target (0-100), measured
+        logarithmically: 0% with the starting heritage, 100% at the target.
+        Doubling the heritage counts the same at the start as at the end (the
+        economy grows by multiplying, so a linear % stays near 0 most of the game)."""
+        target = self.game_config.wealth_target
+        start = max(1, getattr(self, "starting_heritage", 1))
+        if not target or heritage <= start:
+            return 0
+        if heritage >= target or target <= start:
+            return 100
+        return int(100 * math.log(heritage / start) / math.log(target / start))
 
     def _check_wealth_victory(self):
         """After every turn: if a company's heritage reached the target, it
@@ -445,6 +566,7 @@ class Game:
 
     def _game_loop(self):
         company = self.companies[self.turn]
+        magnificent.GENERATION += 1  # cached magnificent effects are old now
 
         # Start of the turn: exterior prices change (not on the very first
         # turn, so the game starts at the base prices) and whatever this
@@ -467,8 +589,12 @@ class Game:
         self._apply_actions(company, actions or [])
         self._produce(company, producing)
         self._pay_dividends(company)
+        self._finance(company)
+        self._finish_magnificent(company)
+        self._resolve_prepared_sabotages(company)
         self._check_wealth_victory()
         self._check_investment_victory()
+        self._check_magnificent_victory()
 
     # Part of the profit investors get (defined in engine/companies.py)
     DIVIDEND_RATE = DIVIDEND_RATE
@@ -477,7 +603,8 @@ class Game:
         """A bot plays its turn (see bot.py) and returns its actions."""
         draft = TurnDraft(company, self.available_plots, self.market, self.companies)
         investment_rounds = self.game_config.investment_rounds if self.game_config.investment_percent else 0
-        Bot(draft, self.game_config.bot_dificulty, self.rng, self.rounds_left, investment_rounds).play()
+        Bot(draft, self.game_config.bot_dificulty, self.rng, self.rounds_left, investment_rounds,
+            self.game_config.magnificent_target, self._round_threats()).play()
         # Only important investments are shown to the players (all of them
         # are in the History screen anyway)
         for action in draft.actions:
@@ -523,7 +650,7 @@ class Game:
         # The building may have been sold or destroyed in the meantime
         if plot not in target.plots or building not in plot.buildings:
             return
-        if self.rng.random() < SABOTAGE_CHANCE:
+        if self.rng.random() < SABOTAGE_CHANCE * (1 - target.effects.defense):
             plot.buildings.remove(building)
             for good, n in sabotage_loot(building):
                 saboteur.inventory[good] = saboteur.amount_of(good) + n
@@ -538,6 +665,142 @@ class Game:
             if target.type == CompanyType.PLAYER:
                 self.game_ui.do_task(ShowMessage(
                     "Sabotage", f"{saboteur.name} tried to sabotage your {name}"))
+
+    # ---------- Interest, loans and taxes (see engine/finance.py) ----------
+
+    def _finance(self, company: Company):
+        """End of the turn: interest on money, interest on the debt, the
+        progressive tax, and the bank seizing plots of who owes too much."""
+        if company.money > 0:
+            earned = round(company.money * finance.CASH_RATE)
+            company.money += earned
+            company.income += earned
+        if company.debt > 0:
+            interest = round(company.debt * finance.LOAN_RATE)
+            paid = min(max(0, company.money), interest)
+            company.money -= paid
+            company.spending += paid
+            company.debt += interest - paid  # what it can't pay is added to the debt
+        own = {c: max(0, sum(self._heritage_without_shares(c).values())) for c in self.companies}
+        total = sum(own.values())
+        if total > 0 and own[company] > 0:
+            tax = round(own[company] * finance.TAX_RATE * own[company] / total)
+            tax = min(max(0, company.money), tax)
+            company.money -= tax
+            company.spending += tax
+        self._seize_if_needed(company)
+
+    def _seize_if_needed(self, company: Company):
+        """If the debt is above SEIZE_SHARE of what it owns, the bank sells
+        its plots (the cheapest with no magnificent building first) and pays
+        the debt with SEIZE_VALUE of what they're worth. It keeps one plot."""
+        def owned() -> int:  # what it owns, without the debt
+            return sum(self._heritage_without_shares(company).values()) + company.debt
+        seized = []
+        while company.debt > owned() * finance.SEIZE_SHARE and len(company.plots) > 1:
+            plots = [p for p in company.plots if not any(b.building_type.is_magnificent for b in p.buildings)]
+            if not plots:
+                break
+            plot = min(plots, key=lambda p: p.price)
+            value = plot.price + sum(sum(self.market.price(g) * n for g, n in b.materials_spent())
+                                     for b in plot.buildings)
+            company.debt -= round(value * finance.SEIZE_VALUE)
+            plot.buildings.clear()
+            company.plots.remove(plot)
+            self.available_plots.append(plot)
+            seized.append(plot.name)
+        if company.debt < 0:  # the sale paid more than the debt
+            company.money -= company.debt
+            company.debt = 0
+        if seized:
+            text = f"The bank seized {company.name}'s plots for its debts: {', '.join(seized)}"
+            self.history.append(HistoryEvent(self.round, text))
+            if company.type == CompanyType.PLAYER:
+                self.game_ui.do_task(ShowMessage("Bank", text))
+
+    # ---------- Magnificent buildings (see engine/magnificent.py) ----------
+
+    def _setup_magnificent(self):
+        """Which magnificent buildings this game has and when they appear."""
+        names = self.game_config.magnificent_enabled
+        enabled = [t for t in magnificent.MAGNIFICENT_TYPES if names is None or t.name in names]
+        magnificent.SCHEDULE[:] = magnificent.schedule(enabled, self.game_config.max_rounds)
+        magnificent.APPEARED.clear()
+
+    def _unlock_magnificent(self):
+        """Start of a round: the magnificent buildings due appear, priced
+        for the economy of this moment (see engine/magnificent.py)."""
+        for round_, building_type in magnificent.SCHEDULE:
+            if round_ > self.round or building_type in magnificent.APPEARED:
+                continue
+            average = sum(sum(self._heritage_without_shares(c).values()) for c in self.companies) / len(self.companies)
+            base_value = sum(self.market.price(g) * n for g, n in building_type.base_materials) \
+                * getattr(building_type, "cost_factor", 1.0)
+            set_scale(building_type, max(0.05, average * magnificent.cost_share(building_type) / max(1, base_value)))
+            magnificent.APPEARED.add(building_type)
+            cost = sum(self.market.price(g) * n for g, n in building_type.materials)
+            text = (f"New magnificent building: {building_type.name} "
+                    f"(materials worth about {format_short_money(cost)})")
+            self.history.append(HistoryEvent(self.round, text))
+            self.game_ui.do_task(ShowMessage("Magnificent building", text))
+
+    def _finish_magnificent(self, company: Company):
+        """End of the turn: if this company finished a magnificent building,
+        it's the only one in the game: the other companies building it lose
+        it and get part of its materials back."""
+        for plot in company.plots:
+            for building in plot.buildings:
+                btype = building.building_type
+                if not btype.is_magnificent or building.under_construction or building.announced:
+                    continue
+                building.announced = True
+                magnificent.GENERATION += 1
+                text = f"{company.name} finished the {btype.name}"
+                self.history.append(HistoryEvent(self.round, text))
+                self.game_ui.do_task(ShowMessage("Magnificent building", text))
+                for other in self.companies:
+                    if other is company:
+                        continue
+                    for other_plot in other.plots:
+                        for b in list(other_plot.buildings):
+                            if b.building_type is btype:
+                                other_plot.buildings.remove(b)
+                                refund = [(g, int(n * magnificent.REFUND_SHARE)) for g, n in btype.materials]
+                                for g, n in refund:
+                                    if n > 0:
+                                        other.inventory[g] = other.amount_of(g) + n
+                                if other.type == CompanyType.PLAYER:
+                                    self.game_ui.do_task(ShowMessage(
+                                        "Magnificent building",
+                                        f"{company.name} finished the {btype.name} first: you got "
+                                        f"{int(magnificent.REFUND_SHARE * 100)}% of its materials back"))
+
+    def _resolve_prepared_sabotages(self, saboteur: Company):
+        """End of the saboteur's turn: the sabotages it prepared that are due
+        this round succeed or fail."""
+        for target in self.companies:
+            for plot in target.plots:
+                for building in list(plot.buildings):
+                    for threat in list(building.threats):
+                        if threat.saboteur is not saboteur or self.round < threat.finish_round:
+                            continue
+                        building.threats.remove(threat)
+                        name = building.building_type.name
+                        chance = magnificent.sabotage_chance(building.protection, target.effects.defense)
+                        if self.rng.random() < chance:
+                            plot.buildings.remove(building)
+                            magnificent.GENERATION += 1
+                            for good, n in building.materials_spent():
+                                saboteur.inventory[good] = saboteur.amount_of(good) + n
+                            text = (f"{saboteur.name} destroyed {target.name}'s {name}: "
+                                    f"anyone can build it again")
+                            self.history.append(HistoryEvent(self.round, text))
+                            self.game_ui.do_task(ShowMessage("Sabotage", text))
+                            break
+                        text = f"The sabotage of {target.name}'s {name} by {saboteur.name} failed"
+                        self.history.append(HistoryEvent(self.round, text))
+                        if CompanyType.PLAYER in (saboteur.type, target.type):
+                            self.game_ui.do_task(ShowMessage("Sabotage", text))
 
     def _remove_shares(self, company: Company, holder: Company, percent: int):
         company.shareholders[holder] -= percent
@@ -576,6 +839,12 @@ class Game:
                 continue
             if building.under_construction or not building.active:
                 continue
+            # Maintenance first: without the money, it doesn't produce
+            upkeep = finance.maintenance(self.market, building)
+            if upkeep > company.money:
+                continue
+            company.money -= upkeep
+            company.spending += upkeep
             # Inputs this turn (more at higher levels). Rates can have
             # decimals: whole units now, the rest carried to the next turn
             carry = dict(building.input_carry)
@@ -588,7 +857,7 @@ class Game:
                 if company.inventory[good] <= 0:
                     del company.inventory[good]
             # With the plot's bonus (features) and the company's (bots)
-            boost = plot.boost_for(building.building_type) + company.production_bonus
+            boost = plot.boost_for(building.building_type) + company.production_boost(building.building_type)
             for good, rate in Building.output_at(building.building_type, building.level, boost):
                 amount = Building.take_whole(rate, building.output_carry, good)
                 if amount <= 0:
@@ -629,7 +898,7 @@ class Game:
         The UI already checked them on its copy, so they're valid here."""
         for action in actions:
             if isinstance(action, BuyPlot):
-                cost = company.buy_price(action.plot.price)
+                cost = company.buy_price(price_for_owner(action.plot, len(company.plots)))
                 company.money -= cost
                 company.spending += cost
                 company.add_plot(action.plot)
@@ -694,6 +963,37 @@ class Game:
                 company.spending += action.cost
                 action.plot.size += 1
                 action.plot.expansions += 1
+
+            elif isinstance(action, PrepareSabotage):
+                company.money -= action.cost
+                company.spending += action.cost
+                finish = self.round + magnificent.SABOTAGE_ROUNDS
+                action.building.threats.append(Threat(company, finish))
+                name = action.building.building_type.name
+                self.history.append(HistoryEvent(
+                    self.round, f"{company.name} is preparing a sabotage of {action.target.name}'s {name}"))
+                if action.target.type == CompanyType.PLAYER:
+                    self.game_ui.do_task(ShowMessage(
+                        "Sabotage", f"{company.name} is preparing a sabotage of your {name}: "
+                                    f"it happens in round {finish}. Buy protection!"))
+
+            elif isinstance(action, TakeLoan):
+                company.money += action.amount
+                company.debt += action.amount
+
+            elif isinstance(action, RepayLoan):
+                company.money -= action.amount
+                company.debt -= action.amount
+
+            elif isinstance(action, HireWorkers):
+                # The workers were used during the turn (builds, mining)
+                company.money -= action.cost
+                company.spending += action.cost
+
+            elif isinstance(action, ProtectBuilding):
+                company.money -= action.cost
+                company.spending += action.cost
+                action.building.protection += 1
 
             elif isinstance(action, Sabotage):
                 company.money -= action.cost

@@ -124,6 +124,16 @@ class Plot:
         """Production bonus this plot gives a building type: 0.5 = +50%."""
         return sum(f.boost_for(building_type) for f in self.features)
 
+    # Manpower per turn each plot gives its owner (workers living there):
+    # a base + some for each unit of space (expansions count). The starting
+    # plot (size 20) gives 100
+    MANPOWER_BASE = 40
+    MANPOWER_PER_SIZE = 3
+
+    @property
+    def manpower(self) -> int:
+        return self.MANPOWER_BASE + self.MANPOWER_PER_SIZE * self.size
+
     # Price of a plot (see price):
     BASE_PRICE = 100_000        # small, so space costs about the same in any size
     PRICE_PER_SIZE = 40_000     # each unit of space
@@ -148,3 +158,28 @@ class Plot:
         self._price += sum(feature.value for feature in self.features)
         return self._price
         
+
+
+# Each extra plot adds less manpower (workers spread over many plots work
+# worse): the plot that gives the most counts fully, the next one
+# MANPOWER_DECAY of its manpower, the next one MANPOWER_DECAY² ... So the
+# total is never more than 1 / (1 - MANPOWER_DECAY) times the best plot
+MANPOWER_DECAY = 0.7
+
+
+def plots_manpower(plots: list) -> int:
+    """Manpower per turn that a group of plots gives together."""
+    ordered = sorted((p.manpower for p in plots), reverse=True)
+    return round(sum(mp * MANPOWER_DECAY ** i for i, mp in enumerate(ordered)))
+
+
+# Buying plots gets dearer the more plots you have: with n plots, the next
+# one costs (1 + PLOT_COUNT_GROWTH) ^ (n - 1) times its price (your second
+# plot costs its price; the 10th one about 2.8 times). It slows down the rush
+# for land at the start; what plots are worth (heritage, selling) doesn't change
+PLOT_COUNT_GROWTH = 0.12
+
+
+def price_for_owner(plot, owned: int) -> int:
+    """What `plot` costs a company that has `owned` plots."""
+    return round(plot.price * (1 + PLOT_COUNT_GROWTH) ** max(0, owned - 1))

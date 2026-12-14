@@ -14,16 +14,17 @@ from textual.containers import Vertical, Horizontal, VerticalScroll, HorizontalS
 from typing import cast
 
 from enum import Enum, auto
-from game import Game, GameConfig, PRESETS, DEFAULT_PRESET
+from game import Game, GameConfig, PRESETS, DEFAULT_PRESET, CHEAP_FACTORS
 
 from ui.ui_tasks import UITask, AskCompanyNames, ShowTurn, ShowMessage, ShowVictory
 
 from ui.ascii_art import GAME_TITLE, PLAY_TITLE
 from ui.theme import MARKET_DARK
 from engine.actions import CompanyNames
-from engine.plots import Plot
+from engine.plots import Plot, plots_manpower
 from engine.companies import CompanyType
-from engine.buildings import Building, BuildingType, BUILDINGS, MAX_LEVEL, GoodsList, ToolsList, REQUIRED
+from engine.buildings import Building, BuildingType, BuildingCategory, BUILDINGS, MAX_LEVEL, GoodsList, ToolsList, REQUIRED
+from engine import magnificent
 from engine.actions import BuildBuilding, BuyGood, SellGood
 from engine.companies import Company
 from engine.control import TAKEOVER_PREMIUM
@@ -117,10 +118,33 @@ class CreateGameMenu(Screen):
                     yield Input(value=str(preset["investment_rounds"]), type="integer", id="investment_rounds",
                                 tooltip="Rounds in a row you must keep that percent of everyone to win")
 
+                    yield Static("Magnificent to win", classes="field_label")
+                    yield Input(value=str(preset["magnificent_target"]), type="integer", id="magnificent_target",
+                                tooltip="Finished magnificent buildings needed to win. 0 = no victory by magnificent")
+
+                    yield Static("Cheaper buildings", classes="field_label")
+                    yield Checkbox(f"Buildings cost {round(CHEAP_FACTORS['normal'] * 100)}%, magnificent "
+                                   f"{round(CHEAP_FACTORS['magnificent'] * 100)}% (for short games)",
+                                   value=preset["cheaper_buildings"], id="cheaper_buildings")
+
+                # Magnificent buildings in the game: all of them by default
+                yield Static("Magnificent buildings", classes="detail_title")
+                yield Static("They appear one by one during the game, the cheapest first.", classes="form_hint")
+                with Grid(id="magnificent_choice"):
+                    for building_type in magnificent.MAGNIFICENT_TYPES:
+                        effects = "; ".join(magnificent.EFFECTS[building_type].describe())
+                        yield Checkbox(building_type.name, value=True, classes="magnificent_choice",
+                                       tooltip=effects)
+
                 # Options to test the game. Off by default
                 yield Static("Debugging", classes="detail_title")
                 yield Checkbox("Control bots manually (you play their turns)", id="debug_control_bots")
                 yield Checkbox("See other companies' inventories", id="debug_show_inventories")
+                with Grid(id="debug_fields", classes="form_fields"):
+                    yield Static("Player money", classes="field_label")
+                    yield Input(placeholder="Same as starting money", type="integer", id="debug_player_money",
+                                tooltip="Starting money of the players only (bots keep the normal one). "
+                                        "Empty or 0 = the normal starting money")
 
                 with Horizontal(id="create_game_buttons", classes="form_buttons"):
                     yield Button("Back", id="back")
@@ -135,7 +159,11 @@ class CreateGameMenu(Screen):
         rounds = cast(int, event.value)
         self.query_one("#max_rounds", Input).value = str(rounds)
         for field, value in PRESETS[rounds].items():
-            self.query_one(f"#{field}", Input).value = str(value)
+            widget = self.query_one(f"#{field}")
+            if isinstance(widget, Checkbox):
+                widget.value = bool(value)
+            else:
+                cast(Input, widget).value = str(value)
 
 
 class ChoosePlayerNames(Screen[list[str] | None]):
@@ -247,6 +275,11 @@ class GameBackground(Screen):
         yield Footer()
 
 
+def loan_step(total: int) -> int:
+    """Loans are chosen in steps: about 1/100 of the total, rounded."""
+    return max(10_000, round(total / 100, -4))
+
+
 class TurnScreen(Screen):
     """Main menu of a company's turn. Dismisses when the turn ends."""
 
@@ -295,11 +328,35 @@ class TurnScreen(Screen):
                     target = self.game.game_config.wealth_target
                     if target:
                         # Progress towards the victory by wealth
-                        percent = min(100, heritage * 100 // target)
+                        percent = self.game.wealth_progress(heritage)
                         yield from self._stat("Heritage (wealth victory):",
                                               f"{format_money(heritage)}  [$text-muted]{percent}% of {format_money(target)}[/]")
                     else:
                         yield from self._stat("Heritage:", format_money(heritage))
+
+                # Hire workers: extra manpower for this turn only
+                with Vertical(id="hire_box"):
+                    hired = f"  ·  [b $accent]{draft.hired}[/] hired this turn" if draft.hired else ""
+                    yield Static(f"Hire workers (this turn only, each one dearer){hired}", classes="stat_label")
+                    yield TradeRow(None, "hire", 0, maximum=max(1, company.manpower_per_turn * 2),
+                                   total_fn=lambda n: draft.hire_cost(n), label="Hire")
+
+                # Bank: borrow and pay back (see engine/finance.py)
+                with Vertical(id="bank_box"):
+                    from engine import finance
+                    debt = draft.debt
+                    yield Static(f"Bank: debt [b $warning]{format_money(debt)}[/] at "
+                                 f"{finance.LOAN_RATE * 100:.1f}% per round  ·  your money earns "
+                                 f"{finance.CASH_RATE * 100:.1f}%", classes="stat_label")
+                    limit = draft.loan_limit()
+                    if limit > 0:
+                        step = loan_step(limit)
+                        yield TradeRow(None, "borrow", 0, maximum=max(1, limit // step),
+                                       total_fn=lambda n, s=step: n * s, label="Borrow")
+                    if debt > 0:
+                        step = loan_step(debt)
+                        yield TradeRow(None, "repay", 0, maximum=max(1, debt // step),
+                                       total_fn=lambda n, s=step: n * s, label="Repay")
 
                 # Grid of actions (2 columns); End turn takes a whole row
                 with Grid(id="turn_actions"):
@@ -320,6 +377,23 @@ class TurnScreen(Screen):
     def on_screen_resume(self):
         # Runs every time this screen is shown again (e.g. coming back from
         # the plots screen): rebuild it so money, actions... are up to date.
+        self.refresh(recompose=True)
+
+    def on_trade_row_requested(self, message: "TradeRow.Requested"):
+        """Hire workers, borrow or pay back."""
+        draft = self.game_app.turn_draft
+        row = message.row
+        if row.mode == "hire":
+            error, title = draft.hire(row.amount), "Can't hire"
+        else:
+            step = loan_step(draft.loan_limit() if row.mode == "borrow" else draft.debt)
+            if row.mode == "borrow":
+                error, title = draft.borrow(row.amount * step), "Can't borrow"
+            else:
+                error, title = draft.repay(min(draft.debt, row.amount * step)), "Can't pay back"
+        if error:
+            self.notify(error, title=title, severity="error")
+            return
         self.refresh(recompose=True)
 
     def on_button_pressed(self, event: Button.Pressed):
@@ -407,14 +481,23 @@ class PlotsScreen(Screen):
         with Vertical(classes=f"plot_card {kind}"):
             with Horizontal(classes="plot_header"):
                 yield Static(plot.name, classes="plot_name")
-                label = "Value" if kind == "owned" else "Price"
-                yield Static(f"{label} {format_money(plot.price)}", classes="plot_price")
+                if kind == "owned":
+                    yield Static(f"Value {format_money(plot.price)}", classes="plot_price")
+                else:
+                    # Dearer the more plots you have
+                    yield Static(f"Price {format_money(self.game_app.turn_draft.plot_cost(plot))}",
+                                 classes="plot_price")
 
             draft = self.game_app.turn_draft
             if kind == "owned":
-                yield Static(f"Space {draft.used_space(plot)} / {draft.plot_size(plot)} used", classes="plot_meta")
+                yield Static(f"Space {draft.used_space(plot)} / {draft.plot_size(plot)} used  ·  "
+                             f"Workers: {plot.manpower} manpower", classes="plot_meta")
             else:
-                yield Static(f"Size {plot.size}", classes="plot_meta")
+                # What it would really add (each extra plot adds less)
+                mine = [p for p in draft.company.plots if p is not plot]
+                extra = plots_manpower(mine + [plot]) - plots_manpower(mine)
+                yield Static(f"Size {plot.size}  ·  Manpower [b]+{extra}[/] per turn for you "
+                             f"({plot.manpower} on its own)", classes="plot_meta")
             if plot.features:
                 yield Static(f"[$success]{format_features(plot)}[/]", classes="plot_features")
 
@@ -523,6 +606,9 @@ class PlotsScreen(Screen):
                     self.notify("You don't have enough money.", severity="error")
                     return
             case "sell":
+                if draft.has_magnificent(plot):
+                    self.notify("A plot with a magnificent building can't be sold.", severity="error")
+                    return
                 if not draft.sell(plot):
                     self.notify("You must keep at least one plot.", severity="error")
                     return
@@ -740,6 +826,15 @@ class BuildingOptionButton(Button):
         self.option = option
 
 
+CATEGORY_HINTS = {
+    BuildingCategory.PRIMARY: "Use no inputs: they get goods from the land.",
+    BuildingCategory.SECONDARY: "Use inputs and make capital goods (materials for other buildings).",
+    BuildingCategory.TERTIARY: "Use inputs and make consumer goods.",
+    BuildingCategory.MAGNIFICENT: ("Only one of each in the whole game. Extremely expensive: they produce a lot "
+                                   "and give you boosts. They can't be upgraded and their plot can't be sold."),
+}
+
+
 class BuildingsScreen(Screen):
     """Buildings of one plot (left) and the buildings that can be built (right)."""
 
@@ -792,13 +887,22 @@ class BuildingsScreen(Screen):
         plot = self.plot
         # Only one building of each type per plot: hide the types
         # that are already here (built or pending)
-        available = [t for t in BUILDINGS.values() if draft.can_build_type(plot, t)]
+        # Magnificent buildings that aren't in this game aren't shown
+        available = [t for t in BUILDINGS.values() if draft.can_build_type(plot, t)
+                     and (not t.is_magnificent or magnificent.appears_in(t) is not None)]
         column.border_title = f"Available to build ({len(available)})"
         if not available:
             yield Static("Every type of building is already on this plot.", classes="plots_empty")
         free = draft.plot_size(plot) - draft.used_space(plot)
-        for building_type in available:
-            yield from self._show_catalog(building_type, fits=building_type.size <= free)
+        # Grouped by category, magnificent last
+        for category in BuildingCategory:
+            types = [t for t in available if t.category is category]
+            if not types:
+                continue
+            yield Static(f"{category.label} buildings", classes="detail_title category_title")
+            yield Static(CATEGORY_HINTS[category], classes="form_hint")
+            for building_type in types:
+                yield from self._show_catalog(building_type, fits=building_type.size <= free)
 
     def _bar(self):
         draft = self.game_app.turn_draft
@@ -830,8 +934,12 @@ class BuildingsScreen(Screen):
             kind = "inactive"
         else:
             kind = "owned"
+        is_magnificent = building.building_type.is_magnificent
+        if is_magnificent and kind == "owned":
+            kind = "magnificent"
         with Vertical(classes=f"plot_card {kind}"):
-            yield from self._card_header(building.building_type.name, f"Level {level} / {MAX_LEVEL}")
+            right = building.building_type.category.label if is_magnificent else f"Level {level} / {MAX_LEVEL}"
+            yield from self._card_header(building.building_type.name, right)
             meta = f"Space {Building.space_at(building.building_type, level + (1 if upgrading_left else 0))}"
             if building.under_construction:
                 meta += (f"  ·  [b $warning]Under construction: {building.manpower_remaining} manpower left[/]"
@@ -846,8 +954,19 @@ class BuildingsScreen(Screen):
             yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level, boost))}"
                          f"{format_boost(self.plot, building.building_type)}"
                          f"{'  (autosell)' if autosell else ''}", classes="building_line")
+            if is_magnificent:
+                for line in magnificent.EFFECTS[building.building_type].describe():
+                    yield Static(f"[b $accent]★ {line}[/]{'' if not building.under_construction else ' (when finished)'}",
+                                 classes="building_line")
             if building.under_construction:
+                if is_magnificent:
+                    others = [c.name for c in draft.magnificent_builders(building.building_type)
+                              if c is not draft.original]
+                    if others:
+                        yield Static(f"[$warning]Also being built by: {', '.join(others)}[/]", classes="building_line")
                 return
+            if is_magnificent:
+                yield from self._protection_lines(building)
             # What the next upgrade gives and costs, to decide if it's worth it
             if building.can_upgrade and not upgrade:
                 utype = draft.upgrade_type(building)
@@ -864,6 +983,20 @@ class BuildingsScreen(Screen):
                     yield BuildingOptionButton(building, "cancel_upgrade", "Cancel upgrade", on=False)
                 elif building.can_upgrade:
                     yield BuildingOptionButton(building, "upgrade", "Upgrade", on=True)
+                if is_magnificent:
+                    cost = draft.protection_cost(building)
+                    if cost is not None:
+                        yield BuildingOptionButton(building, "protect", f"Protect ({format_money(cost)})", on=True)
+
+    def _protection_lines(self, building: Building):
+        draft = self.game_app.turn_draft
+        level = draft.protection_level(building)
+        chance = magnificent.sabotage_chance(level, draft.company.effects.defense)
+        yield Static(f"Protection: level [b]{level} / {magnificent.MAX_PROTECTION}[/]  ·  "
+                     f"a sabotage succeeds {chance * 100:.1f}% of the times", classes="building_line")
+        for threat in building.threats:
+            yield Static(f"[b $error]⚠ {threat.saboteur.name} is preparing a sabotage: it happens in round "
+                         f"{threat.finish_round}[/]", classes="building_line")
 
     def _show_pending(self, action: BuildBuilding):
         building_type = action.building_type
@@ -871,7 +1004,8 @@ class BuildingsScreen(Screen):
         # cancelled, to undo a mistake)
         kind = "under_construction" if action.remaining else "owned"
         with Vertical(classes=f"plot_card {kind}"):
-            yield from self._card_header(building_type.name, "Level 1")
+            right = building_type.category.label if building_type.is_magnificent else "Level 1"
+            yield from self._card_header(building_type.name, right)
             meta = f"Size {building_type.size}"
             if action.remaining:
                 meta += (f"  ·  [b $warning]Under construction: {action.remaining} manpower left[/]"
@@ -886,8 +1020,12 @@ class BuildingsScreen(Screen):
                 yield BuildingButton("Cancel", pending=action, classes="plot_action cancel_plot", compact=True)
 
     def _show_catalog(self, building_type: BuildingType, fits: bool):
-        with Vertical(classes="plot_card for_sale"):
+        draft = self.game_app.turn_draft
+        kind = "magnificent" if building_type.is_magnificent else "for_sale"
+        with Vertical(classes=f"plot_card {kind}"):
             yield from self._card_header(building_type.name, f"Size {building_type.size}")
+            if building_type.is_magnificent:
+                yield from self._magnificent_lines(building_type)
             yield Static(f"Manpower:   {format_manpower(building_type)}", classes="building_line")
             cost = self.game_app.turn_draft.manpower_cost(building_type)
             if cost is None:
@@ -909,8 +1047,29 @@ class BuildingsScreen(Screen):
                 problem = self.game_app.turn_draft.build_problem(self.plot, building_type)
                 hint = f"[$error]{problem}[/]" if problem else ""
                 yield Static(hint, classes="plot_resources")
-                yield BuildingButton("Build", building_type=building_type, disabled=not fits,
+                taken = building_type.is_magnificent and (draft.magnificent_owner(building_type) is not None
+                                                          or building_type not in magnificent.APPEARED)
+                yield BuildingButton("Build", building_type=building_type, disabled=not fits or taken,
                                      classes="plot_action build_plot", compact=True)
+
+    def _magnificent_lines(self, building_type: BuildingType):
+        """Effects and who has it / is building it."""
+        draft = self.game_app.turn_draft
+        for line in magnificent.EFFECTS[building_type].describe():
+            yield Static(f"[b $accent]★ {line}[/]", classes="building_line")
+        owner = draft.magnificent_owner(building_type)
+        builders = [c.name for c in draft.magnificent_builders(building_type)]
+        if building_type not in magnificent.APPEARED:
+            yield Static(f"[$text-muted]Appears in round {magnificent.appears_in(building_type)}[/]",
+                         classes="building_line")
+        elif owner is not None:
+            yield Static(f"[$error]Built by {owner.name}: only one in the game[/]", classes="building_line")
+        elif builders:
+            yield Static(f"[$warning]Being built by: {', '.join(builders)}[/] (the first to finish keeps it; "
+                         f"the others get {int(magnificent.REFUND_SHARE * 100)}% of the materials back)",
+                         classes="building_line")
+        else:
+            yield Static("[$success]Nobody has it yet[/]", classes="building_line")
 
     # ---------- Actions ----------
 
@@ -1003,6 +1162,10 @@ class BuildingsScreen(Screen):
             draft.set_options(building, active, not autosell)
         elif button.option == "cancel_upgrade":
             draft.cancel_upgrade(building)
+        elif button.option == "protect":
+            error = draft.protect(building)
+            if error:
+                self.notify(error, title="Can't protect it", severity="error")
         elif button.option == "upgrade":
             problem = draft.upgrade_problem(building)
             if problem and not problem.startswith("Not enough materials"):
@@ -1342,14 +1505,16 @@ class ViewCompanyButton(Button):
 class SabotageButton(Button):
     """Sabotage (or cancel the sabotage of) another company's building."""
 
-    def __init__(self, target: Company, plot: Plot, building: Building, cancel: bool = False):
-        label = "Cancel" if cancel else "Sabotage"
+    def __init__(self, target: Company, plot: Plot, building: Building, cancel: bool = False,
+                 prepare: bool = False):
+        label = "Cancel" if cancel else ("Prepare sabotage" if prepare else "Sabotage")
         style = "cancel_plot" if cancel else "sell_plot"
         super().__init__(label, classes=f"plot_action {style}", compact=True)
         self.target = target
         self.plot = plot
         self.building = building
         self.cancel = cancel
+        self.prepare = prepare   # magnificent building: sabotage over several rounds
 
 
 class SabotageDialog(ModalScreen[bool]):
@@ -1378,6 +1543,46 @@ class SabotageDialog(ModalScreen[bool]):
             with Horizontal(classes="form_buttons"):
                 yield Button("Cancel", id="sabotage_no")
                 yield Button("Sabotage", id="sabotage_yes", variant="error", disabled=not affordable)
+
+    def on_button_pressed(self, event: Button.Pressed):
+        event.stop()
+        self.dismiss(event.button.id == "sabotage_yes")
+
+
+class PrepareSabotageDialog(ModalScreen[bool]):
+    """Confirms the sabotage of a magnificent building: it takes several
+    rounds and the owner is told who and when."""
+
+    def __init__(self, target_name: str, building: Building, cost: int, money: int,
+                 chance: float, finish_round: int):
+        super().__init__()
+        self.target_name = target_name
+        self.building = building
+        self.cost = cost
+        self.money = money
+        self.chance = chance
+        self.finish_round = finish_round
+
+    def compose(self):
+        affordable = self.cost <= self.money
+        with Vertical(id="sabotage_dialog", classes="dialog_box") as box:
+            box.border_title = f"Prepare sabotage of {self.building.building_type.name}"
+            yield Static(f"Magnificent building of {self.target_name}.", classes="form_hint")
+            yield Static(f"Cost:      [b $accent]{format_money(self.cost)}[/] (paid now, even if it fails)")
+            yield Static(f"Happens:   in round [b]{self.finish_round}[/] "
+                         f"({magnificent.SABOTAGE_ROUNDS} rounds to prepare it)")
+            yield Static(f"Chance:    [b]{self.chance * 100:.1f}%[/] with its protection now "
+                         f"(level {self.building.protection}/{magnificent.MAX_PROTECTION})")
+            yield Static(f"[$warning]{self.target_name} will know it's you and when, "
+                         f"and can buy more protection meanwhile.[/]", classes="dialog_note")
+            yield Static("If it works, it's destroyed, you get its materials and anyone can build it again:")
+            yield Static(f"   {format_goods(self.building.materials_spent())}", classes="dialog_plan")
+            if not affordable:
+                yield Static(f"[$error]You don't have enough money ({format_money(self.money)}).[/]",
+                             classes="dialog_note")
+            with Horizontal(classes="form_buttons"):
+                yield Button("Cancel", id="sabotage_no")
+                yield Button("Prepare", id="sabotage_yes", variant="error", disabled=not affordable)
 
     def on_button_pressed(self, event: Button.Pressed):
         event.stop()
@@ -1515,7 +1720,7 @@ class CompaniesScreen(Screen):
                 with Horizontal(classes="plot_header"):
                     yield Static(plot.name, classes="plot_name")
                     yield Static(f"Value {format_money(plot.price)}", classes="plot_price")
-                yield Static(f"Size {plot.size}", classes="plot_meta")
+                yield Static(f"Size {plot.size}  ·  Workers: {plot.manpower} manpower", classes="plot_meta")
                 if plot.features:
                     yield Static(f"Features:   [$success]{format_features(plot)}[/]", classes="building_line")
                 if plot.resources:
@@ -1530,6 +1735,9 @@ class CompaniesScreen(Screen):
                     if b.under_construction:
                         text += " [$warning]under construction[/]"
                     with Horizontal(classes="plot_footer"):
+                        if b.building_type.is_magnificent:
+                            yield from self._magnificent_row(company, plot, b, text)
+                            continue
                         ordered = draft.pending_sabotage(b)
                         if ordered:
                             yield Static(f"{text}  [b $warning]Sabotage ordered[/] (result at the end of your turn)",
@@ -1539,11 +1747,46 @@ class CompaniesScreen(Screen):
                             yield Static(text, classes="plot_resources")
                             yield SabotageButton(company, plot, b)
 
+    def _magnificent_row(self, company: Company, plot: Plot, building: Building, text: str):
+        draft = self.game_app.turn_draft
+        text = f"[b $accent]★[/] {text}"
+        if building.under_construction:
+            yield Static(text, classes="plot_resources")
+            return
+        text += f"  ·  protection {building.protection}/{magnificent.MAX_PROTECTION}"
+        mine = [t for t in building.threats if t.saboteur is draft.original]
+        if draft.pending_prepare(building):
+            yield Static(f"{text}  [b $warning]Sabotage being prepared[/] "
+                         f"(round {self.game.round + magnificent.SABOTAGE_ROUNDS})", classes="plot_resources")
+            yield SabotageButton(company, plot, building, cancel=True)
+        elif mine:
+            yield Static(f"{text}  [b $warning]Your sabotage happens in round {mine[0].finish_round}[/]",
+                         classes="plot_resources")
+        else:
+            yield Static(text, classes="plot_resources")
+            yield SabotageButton(company, plot, building, prepare=True)
+
     # ---------- Actions ----------
 
     async def reload(self):
         """Show the current data (the columns keep their scroll)."""
         await reload_sections(self)
+
+    def _ask_prepare_sabotage(self, button: "SabotageButton"):
+        draft = self.game_app.turn_draft
+        building = button.building
+        chance = magnificent.sabotage_chance(building.protection, button.target.effects.defense)
+        dialog = PrepareSabotageDialog(button.target.name, building, draft.prepare_sabotage_cost(building),
+                                       draft.company.money, chance, self.game.round + magnificent.SABOTAGE_ROUNDS)
+
+        def answered(go: bool | None):
+            if go:
+                error = draft.prepare_sabotage(button.target, button.plot, building)
+                if error:
+                    self.notify(error, severity="error")
+                self.call_later(self.reload)
+
+        self.app.push_screen(dialog, answered)
 
     def _ask_sabotage(self, button: "SabotageButton"):
         draft = self.game_app.turn_draft
@@ -1563,9 +1806,13 @@ class CompaniesScreen(Screen):
     async def on_button_pressed(self, event: Button.Pressed):
         if isinstance(event.button, SabotageButton):
             event.stop()
+            draft = self.game_app.turn_draft
             if event.button.cancel:
-                self.game_app.turn_draft.cancel_action(self.game_app.turn_draft.pending_sabotage(event.button.building))
+                pending = draft.pending_sabotage(event.button.building) or draft.pending_prepare(event.button.building)
+                draft.cancel_action(pending)
                 await self.reload()
+            elif event.button.prepare:
+                self._ask_prepare_sabotage(event.button)
             else:
                 self._ask_sabotage(event.button)
             return
@@ -1639,7 +1886,7 @@ class VictoriesScreen(Screen):
                     column.border_title = f"Victory by {standing.name.lower()}"
                     yield Static(standing.how, classes="form_hint")
                     if standing.target:
-                        yield Static(f"Target: [b $accent]{format_money(standing.target)}[/]",
+                        yield Static(f"Target: [b $accent]{self._score(standing, standing.target)}[/]",
                                      classes="victory_status")
                     if standing.status:
                         yield Static(standing.status, classes="victory_status")
@@ -1648,6 +1895,13 @@ class VictoriesScreen(Screen):
             yield Static("Values at the start of this turn", id="bar_status")
             yield Button("Back", id="back")
         yield Footer()
+
+    @staticmethod
+    def _score(standing, value: int) -> str:
+        if standing.unit == "money":
+            return format_money(value)
+        unit = standing.unit[:-1] if value == 1 and standing.unit.endswith("s") else standing.unit
+        return f"{value} {unit}"
 
     def _ranking(self, standing, you):
         for position, (company, score) in enumerate(standing.ranking, start=1):
@@ -1658,11 +1912,11 @@ class VictoriesScreen(Screen):
                 with Horizontal(classes="plot_header"):
                     name = f"{position}. {company.name}" + ("  [$text-muted](you)[/]" if company is you else "")
                     yield Static(name, classes="plot_name")
-                    yield Static(format_money(score), classes="plot_price")
+                    yield Static(self._score(standing, score), classes="plot_price")
                 if company in standing.details:
                     yield Static(standing.details[company], classes="plot_meta")
                 if standing.target:
-                    percent = max(0, min(100, score * 100 // standing.target))
+                    percent = standing.progress.get(company, max(0, min(100, score * 100 // standing.target)))
                     with Horizontal(classes="victory_progress_row"):
                         bar = ProgressBar(total=100, show_eta=False, show_percentage=False,
                                           classes="victory_progress")
@@ -1690,6 +1944,7 @@ class VictoryScreen(Screen[None]):
                     "heritage": "the highest total heritage when the last round is over",
                     "wealth": "the first to reach the heritage needed to win",
                     "investment": "kept enough of every company for the rounds needed",
+                    "magnificent": "the first to own the magnificent buildings needed",
                 }.get(task.victory, task.victory)
                 yield Static(f"Victory by {task.victory}: {how}.", classes="form_hint")
                 for position, (company, parts) in enumerate(task.ranking, start=1):
@@ -1812,6 +2067,8 @@ class MarketConqueror(App):
                 return 0
         investment_percent = min(100, optional("#investment_percent"))
         investment_rounds = max(1, optional("#investment_rounds"))
+        debug_player_money = optional("#debug_player_money")
+        magnificent_target = optional("#magnificent_target")
 
         numbers: dict[str, int] = {}
         for name, field in inputs.items():
@@ -1831,8 +2088,12 @@ class MarketConqueror(App):
             wealth_target=wealth_target,
             investment_percent=investment_percent,
             investment_rounds=investment_rounds,
+            magnificent_target=magnificent_target,
+            cheaper_buildings=screen.query_one("#cheaper_buildings", Checkbox).value,
+            magnificent_enabled=[str(c.label) for c in screen.query(".magnificent_choice").results(Checkbox) if c.value],
             debug_control_bots=screen.query_one("#debug_control_bots", Checkbox).value,
             debug_show_inventories=screen.query_one("#debug_show_inventories", Checkbox).value,
+            debug_player_money=debug_player_money,
         )
         self._run_game(cast(int, selects["Players"].value), cast(int, selects["Bots"].value), config)
 

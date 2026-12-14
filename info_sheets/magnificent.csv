@@ -1,0 +1,9 @@
+Name,Effects
+Space Launch Center,"[(SECONDARY, 0.3)]"
+Grand Dam,"[(MANPOWER, 60)]"
+World Stock Exchange,"[(BUY, 0.1)]"
+Royal Botanical Gardens,"[(PRIMARY, 0.3)]"
+Grand Bazaar,"[(TERTIARY, 0.25)]"
+Inter-Ocean Canal,"[(SELL, 0.1)]"
+Iron Citadel,"[(DEFENSE, 0.6)]"
+Global Research Institute,"[(ALL, 0.1), (MANPOWER, 20)]"

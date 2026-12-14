@@ -26,18 +26,49 @@ ToolsList = list[tuple[GameGoodType, float]]
 REQUIRED = math.inf
 
 
+class BuildingCategory(Enum):
+    """Kind of building (Category column of buildings.csv).
+    PRIMARY: uses no inputs (farms, mines...).
+    SECONDARY: uses inputs and makes capital goods (steel, planks...).
+    TERTIARY: uses inputs and makes consumer goods (bread, clothes...).
+    MAGNIFICENT: unique in the game, extremely expensive; produces a lot and
+    gives its owner boosts (see engine/magnificent.py)."""
+    PRIMARY = "Primary"
+    SECONDARY = "Secondary"
+    TERTIARY = "Tertiary"
+    MAGNIFICENT = "Magnificent"
+
+    @property
+    def label(self) -> str:
+        return self.value
+
+
 class BuildingType:
     """Defines a type of building: what it costs to build and what it produces."""
 
     def __init__(self, name: str, materials: GoodsList, tools: ToolsList, manpower: int,
-                 inputs: GoodsList, outputs: GoodsList, size: int) -> None:
+                 inputs: GoodsList, outputs: GoodsList, size: int,
+                 category: BuildingCategory = BuildingCategory.PRIMARY) -> None:
         self.name: str = name
+        self.category: BuildingCategory = category
         self.materials: GoodsList = materials  # spent to build it
         self.tools: ToolsList = tools          # (tool, manpower multiplier or REQUIRED)
         self.manpower: int = manpower
         self.inputs: GoodsList = inputs        # consumed when producing
         self.outputs: GoodsList = outputs      # produced
         self.size: int = size
+        # The costs in buildings.csv (materials and manpower above can be
+        # scaled for a game, see apply_cost_factors)
+        self.base_materials: GoodsList = list(materials)
+        self.base_manpower: int = manpower
+        self.base_outputs: GoodsList = list(outputs)
+        # Magnificent: its size in this game (set when it appears, see
+        # Game._unlock_magnificent): materials and outputs x this
+        self.scale: float = 1.0
+
+    @property
+    def is_magnificent(self) -> bool:
+        return self.category is BuildingCategory.MAGNIFICENT
 
     def manpower_with(self, tool: GameGoodType) -> int:
         """Manpower needed when using this tool, as a whole number.
@@ -88,6 +119,15 @@ class GameBuildingTypes(Enum):
     ELECTRONICS_FACTORY = auto()
     PHARMA_LAB = auto()
     WATCHMAKER = auto()
+    # Magnificent: only one of each in the whole game
+    SPACE_LAUNCH_CENTER = auto()
+    GRAND_DAM = auto()
+    WORLD_STOCK_EXCHANGE = auto()
+    ROYAL_BOTANICAL_GARDENS = auto()
+    GRAND_BAZAAR = auto()
+    INTER_OCEAN_CANAL = auto()
+    IRON_CITADEL = auto()
+    GLOBAL_RESEARCH_INSTITUTE = auto()
 
     @property
     def building(self) -> BuildingType:
@@ -189,6 +229,37 @@ def _parse_int(text: str, building: str, column: str) -> int:
         ) from None
 
 
+def _parse_category(text: str, building: str) -> BuildingCategory:
+    try:
+        return BuildingCategory[text.strip().upper()]
+    except KeyError:
+        options = ", ".join(c.name for c in BuildingCategory)
+        raise ValueError(f"buildings.csv, '{building}', column 'Category': "
+                         f"'{text}' must be one of {options}") from None
+
+
+def _check_category(building_type: BuildingType) -> None:
+    """The category has to match what the building does: primary without
+    inputs; secondary and tertiary with inputs, making mostly capital goods
+    (secondary) or consumer goods (tertiary), by value."""
+    from engine.goods import GoodType
+    category, name = building_type.category, building_type.name
+    if category is BuildingCategory.MAGNIFICENT:
+        return
+    if category is BuildingCategory.PRIMARY:
+        if building_type.inputs:
+            raise ValueError(f"buildings.csv, '{name}': a PRIMARY building can't have inputs")
+        return
+    if not building_type.inputs:
+        raise ValueError(f"buildings.csv, '{name}': a {category.name} building needs inputs (else it's PRIMARY)")
+    consumer = sum(g.good.base_price * n for g, n in building_type.outputs if g.good.good_type is GoodType.CONSUMER)
+    capital = sum(g.good.base_price * n for g, n in building_type.outputs if g.good.good_type is not GoodType.CONSUMER)
+    expected = BuildingCategory.TERTIARY if consumer > capital else BuildingCategory.SECONDARY
+    if category is not expected:
+        raise ValueError(f"buildings.csv, '{name}': it makes mostly "
+                         f"{'consumer' if consumer > capital else 'capital'} goods, so it's {expected.name}")
+
+
 def load_buildings(path: Path = buildings_path) -> dict[GameBuildingTypes, BuildingType]:
     buildings: dict[GameBuildingTypes, BuildingType] = {}
 
@@ -198,7 +269,7 @@ def load_buildings(path: Path = buildings_path) -> dict[GameBuildingTypes, Build
         for row in csv.DictReader(file, skipinitialspace=True):
             name = row["Name"].strip()
             try:
-                member = GameBuildingTypes[name.upper().replace(" ", "_")]
+                member = GameBuildingTypes[name.upper().replace(" ", "_").replace("-", "_")]
             except KeyError:
                 raise ValueError(
                     f"buildings.csv: unknown building '{name}'. Add it to GameBuildingTypes."
@@ -212,7 +283,9 @@ def load_buildings(path: Path = buildings_path) -> dict[GameBuildingTypes, Build
                 inputs=_parse_goods_list(row["Inputs"] or "", name, "Inputs"),
                 outputs=_parse_goods_list(row["Outputs"] or "", name, "Outputs"),
                 size=_parse_int(row["Size"] or "", name, "Size"),
+                category=_parse_category(row.get("Category") or "", name),
             )
+            _check_category(buildings[member])
 
     missing = set(GameBuildingTypes) - buildings.keys()
     if missing:
@@ -222,6 +295,34 @@ def load_buildings(path: Path = buildings_path) -> dict[GameBuildingTypes, Build
 
 
 BUILDINGS = load_buildings()
+
+
+def apply_cost_factors(normal: float = 1.0, magnificent: float = 1.0) -> None:
+    """Scale what every building costs (materials and manpower) for a game:
+    `normal` for normal buildings, `magnificent` for magnificent ones. 1 = as
+    in buildings.csv. Upgrades follow (they're a part of the building's cost).
+    The same BuildingType objects are changed, so everything that uses them
+    (prices, sabotage, heritage...) sees the new costs."""
+    for building_type in BUILDINGS.values():
+        factor = magnificent if building_type.is_magnificent else normal
+        building_type.cost_factor = factor
+        building_type.scale = 1.0
+        _apply(building_type)
+
+
+def set_scale(building_type: BuildingType, scale: float) -> None:
+    """Make a magnificent building bigger or smaller for this game: its
+    materials and its outputs x `scale` (manpower doesn't change)."""
+    building_type.scale = scale
+    _apply(building_type)
+
+
+def _apply(building_type: BuildingType) -> None:
+    factor = getattr(building_type, "cost_factor", 1.0)
+    scale = building_type.scale
+    building_type.materials = [(g, max(1, math.ceil(n * factor * scale))) for g, n in building_type.base_materials]
+    building_type.manpower = max(1, math.ceil(building_type.base_manpower * factor))
+    building_type.outputs = [(g, round(n * scale, 2)) for g, n in building_type.base_outputs]
 
 
 MAX_LEVEL = 4               # level 1 + 3 upgrades
@@ -258,6 +359,7 @@ def upgrade_type(building_type: "BuildingType", to_level: int) -> "BuildingType"
         inputs=building_type.inputs,
         outputs=building_type.outputs,
         size=building_type.size,
+        category=building_type.category,
     )
 
 
@@ -280,6 +382,11 @@ class Building():
         # Decimals of production not produced/used yet: {good: 0.5}
         self.output_carry: dict = {}
         self.input_carry: dict = {}
+        # Magnificent only: protection level against sabotage, and the
+        # sabotages being prepared against it (see engine/magnificent.py)
+        self.protection: int = 0
+        self.threats: list = []
+        self.announced: bool = False   # its completion was already told
 
     @staticmethod
     def take_whole(rate: float, carry: dict, good) -> int:
@@ -318,7 +425,8 @@ class Building():
 
     @property
     def can_upgrade(self) -> bool:
-        return not self.under_construction and not self.upgrading and self.level < MAX_LEVEL
+        return (not self.under_construction and not self.upgrading and self.level < MAX_LEVEL
+                and not self.building_type.is_magnificent)
 
     # Production can have decimals (1.5 clothes per turn): the whole units
     # are produced each turn and the rest is kept for the next one (see
