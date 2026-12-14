@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ui.ui_tasks import *
@@ -14,6 +14,7 @@ from engine.buildings import Building, GameBuildingTypes, round_half_up, upgrade
 from engine.market import Market
 from engine.sabotage import SABOTAGE_CHANCE, sabotage_loot
 from bot import Bot, set_bot_advantages
+from engine.control import Control
 from ui.turn_draft import TurnDraft
 
 import random
@@ -41,6 +42,23 @@ class GameConfig:
     # 2 000 M in simulations), so it's a victory for whoever plays better
     # than that and gets there first
     wealth_target: int = 2_500_000_000
+    # Victory by investment: own at least this percent of every other company
+    # (counting the shares of the companies you control, see
+    # engine/control.py) for investment_rounds rounds in a row. 0 = off
+    investment_percent: int = 50
+    investment_rounds: int = 40
+
+
+@dataclass
+class VictoryStanding:
+    """Who is winning one kind of victory (for the Victories screen).
+    To add a new victory, add its standing in Game.victory_standings."""
+    name: str                            # "Heritage", "Wealth"...
+    how: str                             # how to win it, one sentence
+    ranking: list[tuple["Company", int]]  # best first, with each one's score (€)
+    target: int = 0                      # score that wins right away (0 = none)
+    status: str = ""                     # e.g. "120 rounds left"
+    details: dict = field(default_factory=dict)  # {company: extra line}
 
 
 @dataclass
@@ -175,6 +193,9 @@ class Game:
             starting_plot.buildings.append(Building(GameBuildingTypes.CROPS.building))
             bot = Company(name=f"{new_company_name} {new_company_suffix}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=[starting_plot])
             set_bot_advantages(bot, self.game_config.bot_dificulty)
+            # Some bots try to win by investment (see bot.py)
+            if self.rng.random() < self.INVESTOR_CHANCE:
+                bot.strategy = "investor"
             self.companies.append(bot)
 
         random.shuffle(self.companies)
@@ -195,6 +216,10 @@ class Game:
         self.playing = True
         self.turn = 0
         self.total_turns = 0
+        self.next_plot_turn = self._roll_next_plot_turn()
+        # Victory by investment: round when each company started owning
+        # enough of everyone (see _check_investment_victory)
+        self.investment_since: dict[Company, int] = {}
 
         # The game ends when the last round is over, or when someone wins
         # earlier (e.g. by wealth, checked after every turn): see _end_game
@@ -204,17 +229,24 @@ class Game:
                 break
             self.total_turns += 1
             self.turn = self.total_turns % len(self.companies)
-            # A round just ended (everyone played): every NEW_PLOTS_EVERY
-            # rounds, new plots go on sale
-            if self.turn == 0 and (self.round - 1) % self.NEW_PLOTS_EVERY == 0:
-                self._add_market_plots()
+            # Every NEW_PLOT_TURNS turns (random, counted in turns, not
+            # rounds) a new plot goes on sale
+            if self.total_turns >= self.next_plot_turn:
+                self._add_market_plot()
+                self.next_plot_turn = self._roll_next_plot_turn()
             # The last round is over: victory by heritage
             if self.turn == 0 and self.round > self.game_config.max_rounds:
                 self._end_game()
 
-    # Every this many rounds, new plots go on sale (half as many as there are
-    # companies, at least 1), so the market doesn't run out of plots
-    NEW_PLOTS_EVERY = 20
+    # A new plot goes on sale every NEW_PLOT_TURNS turns ± NEW_PLOT_JITTER
+    # (random each time), so the market doesn't run out of plots
+    NEW_PLOT_TURNS = 20
+    NEW_PLOT_JITTER = 5
+
+    def _roll_next_plot_turn(self) -> int:
+        """Turn (total_turns) when the next plot goes on sale."""
+        return self.total_turns + self.rng.randint(self.NEW_PLOT_TURNS - self.NEW_PLOT_JITTER,
+                                                   self.NEW_PLOT_TURNS + self.NEW_PLOT_JITTER)
 
     @property
     def round(self) -> int:
@@ -233,10 +265,14 @@ class Game:
             new_plot_resources.append(Resource(new_resource_types[i], rng.randint(1, 5)))
         return Plot(name="", size=rng.randint(4, 50), resources=new_plot_resources, rng=rng)
 
+    # Chance of each bot to play for the victory by investment (see bot.py)
+    INVESTOR_CHANCE = 0.3
+
     # Every company (players and bots) starts with the same plot: size 20,
     # 5 wild cows to mine, and no features (nobody starts with luck)
     STARTING_PLOT_SIZE = 20
     STARTING_COWS = 5
+
 
     def _starting_plot(self, name: str) -> Plot:
         return Plot(name=name, size=self.STARTING_PLOT_SIZE, relief=0,
@@ -247,18 +283,7 @@ class Game:
 
     def _heritage_without_shares(self, company: Company) -> dict[str, int]:
         """Everything a company owns except its shares of other companies."""
-        market = self.market
-        buildings = 0
-        for plot in company.plots:
-            for building in plot.buildings:
-                # What it cost: its materials plus the materials of each upgrade
-                buildings += sum(market.price(g) * n for g, n in building.materials_spent())
-        return {
-            "money": company.money,
-            "plots": sum(plot.price for plot in company.plots),
-            "buildings": buildings,
-            "goods": sum(market.price(g) * n for g, n in company.inventory.items()),
-        }
+        return own_heritage(company, self.market)
 
     def heritage(self, company: Company) -> dict[str, int]:
         """Total heritage of a company and its parts: money, plots, buildings
@@ -284,6 +309,89 @@ class Game:
         """Rounds left after the current one."""
         return max(0, self.game_config.max_rounds - self.round)
 
+    def victory_standings(self) -> list[VictoryStanding]:
+        """Who is winning each victory right now, best first."""
+        by_heritage = sorted(((c, self.heritage(c)["total"]) for c in self.companies),
+                             key=lambda cv: cv[1], reverse=True)
+        left = self.rounds_left
+        standings = [VictoryStanding(
+            "Heritage", "The highest total heritage when the last round is over.", by_heritage,
+            status=f"{left} rounds left" if left else "Last round!")]
+        target = self.game_config.wealth_target
+        if target:
+            standings.append(VictoryStanding(
+                "Wealth", "The first company whose heritage reaches the target wins at once.",
+                by_heritage, target=target))
+        percent = self.game_config.investment_percent
+        if percent:
+            standings.append(self._investment_standing(percent))
+        return standings
+
+    def _investment_standing(self, percent: int) -> VictoryStanding:
+        """Who has more invested (the value of its shares) and, if someone
+        already owns enough of everyone, that one first."""
+        control = self.control()
+        others = len(self.companies) - 1
+        invested = {c: self.heritage(c)["shares"] for c in self.companies}
+        qualified = [c for c in self.companies if c in self.investment_since]
+        ranking = sorted(self.companies, key=lambda c: (c in qualified, invested[c]), reverse=True)
+        details = {}
+        for c in self.companies:
+            left = self.investment_rounds_left(c)
+            if left is not None:
+                details[c] = f"[b $success]Owns {percent}% of everyone[/]: wins in {left} rounds"
+            else:
+                details[c] = (f"Controls {len(control.controlled[c])} of {others} companies  ·  "
+                              f"at least {control.lowest_stake(c)}% of everyone")
+        if qualified:
+            leader = qualified[0]
+            status = (f"[b $success]{leader.name}[/] owns {percent}% of everyone: "
+                      f"wins in {self.investment_rounds_left(leader)} rounds")
+        else:
+            status = "Nobody owns that much of everyone yet. Money invested by each company:"
+        return VictoryStanding(
+            "Investment",
+            f"Own at least {percent}% of every company (shares of the companies you control count) "
+            f"for {self.game_config.investment_rounds} rounds in a row.",
+            [(c, invested[c]) for c in ranking], status=status, details=details)
+
+    def control(self) -> Control:
+        """Who controls whom right now (real shares)."""
+        return Control(self.companies, lambda c: c.shareholders)
+
+    def _check_investment_victory(self):
+        """After every turn: a company that owns at least investment_percent
+        of every other company (counting the ones it controls) for
+        investment_rounds rounds in a row wins."""
+        percent = self.game_config.investment_percent
+        if not percent or not self.playing or len(self.companies) < 2:
+            return
+        control = self.control()
+        for company in self.companies:
+            enough = control.lowest_stake(company) >= percent
+            if enough and company not in self.investment_since:
+                self.investment_since[company] = self.round
+                text = (f"{company.name} owns {percent}% of every company: it wins by investment "
+                        f"if it keeps it {self.game_config.investment_rounds} rounds")
+                self.history.append(HistoryEvent(self.round, text))
+                self.game_ui.do_task(ShowMessage("Investment", text))
+            elif not enough and company in self.investment_since:
+                del self.investment_since[company]
+                self.history.append(HistoryEvent(
+                    self.round, f"{company.name} no longer owns {percent}% of every company"))
+        winners = [c for c, since in self.investment_since.items()
+                   if self.round - since >= self.game_config.investment_rounds]
+        if winners:
+            self._end_game("investment", winners[0])
+
+    def investment_rounds_left(self, company: Company) -> int | None:
+        """Rounds `company` still has to keep its shares to win by
+        investment, or None if it doesn't own enough of everyone."""
+        since = self.investment_since.get(company)
+        if since is None:
+            return None
+        return max(0, self.game_config.investment_rounds - (self.round - since))
+
     def _check_wealth_victory(self):
         """After every turn: if a company's heritage reached the target, it
         wins (if several did, the richest)."""
@@ -293,24 +401,26 @@ class Game:
         if any(self.heritage(c)["total"] >= target for c in self.companies):
             self._end_game("wealth")
 
-    def _end_game(self, victory: str = "heritage"):
+    def _end_game(self, victory: str = "heritage", winner: Company | None = None):
         """The game is over: the company with the highest heritage wins
-        (victory by heritage at the end, or by wealth when reaching the target)."""
+        (victory by heritage at the end, or by wealth when reaching the
+        target), or `winner` (victory by investment). The ranking is by
+        heritage, with the winner first."""
         ranking = sorted(((self.heritage(c), c) for c in self.companies),
-                         key=lambda hc: hc[0]["total"], reverse=True)
+                         key=lambda hc: (hc[1] is winner, hc[0]["total"]), reverse=True)
         winner = ranking[0][1]
         self.history.append(HistoryEvent(min(self.round, self.game_config.max_rounds),
                                          f"{winner.name} won by {victory}"))
         self.playing = False
         self.game_ui.do_task(ShowVictory(winner, victory, [(c, h) for h, c in ranking]))
 
-    def _add_market_plots(self):
-        new_plots = [self._new_market_plot() for _ in range(max(1, len(self.companies) // 2))]
-        self.available_plots.extend(new_plots)
-        names = ", ".join(p.name for p in new_plots)
-        text = f"{len(new_plots)} new plots for sale: {names}"
+    def _add_market_plot(self):
+        new_plot = self._new_market_plot()
+        self.available_plots.append(new_plot)
+        text = f"New plot for sale: {new_plot.name}"
         self.history.append(HistoryEvent(self.round, text))
-        self.game_ui.do_task(ShowMessage("New plots", text))
+        self.game_ui.do_task(ShowMessage("New plot", text))
+
     def _game_loop(self):
         company = self.companies[self.turn]
 
@@ -336,6 +446,7 @@ class Game:
         self._produce(company, producing)
         self._pay_dividends(company)
         self._check_wealth_victory()
+        self._check_investment_victory()
 
     # Part of the profit investors get (defined in engine/companies.py)
     DIVIDEND_RATE = DIVIDEND_RATE
@@ -343,7 +454,8 @@ class Game:
     def _bot_turn(self, company: Company) -> list[Action]:
         """A bot plays its turn (see bot.py) and returns its actions."""
         draft = TurnDraft(company, self.available_plots, self.market, self.companies)
-        Bot(draft, self.game_config.bot_dificulty, self.rng, self.rounds_left).play()
+        investment_rounds = self.game_config.investment_rounds if self.game_config.investment_percent else 0
+        Bot(draft, self.game_config.bot_dificulty, self.rng, self.rounds_left, investment_rounds).play()
         # Only important investments are shown to the players (all of them
         # are in the History screen anyway)
         for action in draft.actions:

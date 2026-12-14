@@ -15,7 +15,8 @@ from engine.buildings import Building, upgrade_type
 from engine.companies import DIVIDEND_RATE
 from engine.buildings import round_half_up
 from engine.buildings import BuildingType, GoodsList
-from engine.companies import Company
+from engine.companies import Company, own_heritage
+from engine.control import Control, fair_price, TAKEOVER_PREMIUM
 from engine.goods import GameGoodType
 from engine.market import Market, Listing
 from engine.plots import Plot
@@ -581,14 +582,36 @@ class TurnDraft:
     def my_share_of(self, company: Company) -> int:
         return self.shareholders_of(company).get(self.original, 0)
 
-    def company_value(self, company: Company) -> int:
-        """Plots + goods at market price (no money). Yours includes this turn's changes."""
-        real = self.company if company is self.original else company
-        return real.calculate_value(self.goods_market)
+    def heritage_of(self, company: Company) -> int:
+        """Heritage without shares (what share prices are based on). Yours and
+        other companies' money include this turn's changes."""
+        if company is self.original:
+            return sum(own_heritage(self.company, self.goods_market).values())
+        return sum(own_heritage(company, self.goods_market, self.money_of(company)).values())
 
-    def shares_price(self, company: Company, percent: int) -> int:
-        """What `percent` of a company costs (or pays) at its current value."""
-        return round_half_up(self.company_value(company) * percent / 100)
+    def control(self) -> Control:
+        """Who controls whom, counting this turn's share deals."""
+        return Control(self.companies, self.shareholders_of)
+
+    def invest_price(self, company: Company, percent: int) -> int:
+        """What buying `percent` more of a company costs (fair price)."""
+        mine = self.my_share_of(company)
+        return fair_price(self.heritage_of(company), mine, mine + percent)
+
+    def sell_price(self, company: Company, percent: int) -> int:
+        """What the company pays you for `percent` of it (fair price)."""
+        mine = self.my_share_of(company)
+        return fair_price(self.heritage_of(company), mine, mine - percent)
+
+    def buy_back_price(self, holder: Company, percent: int) -> int:
+        """What buying back `percent` of your company from `holder` costs:
+        the fair price, plus the takeover premium if `holder` is part of
+        the group that controls you."""
+        owned = self.shareholders_of(self.original).get(holder, 0)
+        price = fair_price(self.heritage_of(self.original), owned, owned - percent)
+        if self.control().holder_is_controller(self.original, holder):
+            price = round(price * (1 + TAKEOVER_PREMIUM))
+        return price
 
     def max_invest(self, company: Company) -> int:
         """Percent of a company still available to buy (100% between all)."""
@@ -616,9 +639,9 @@ class TurnDraft:
             return "The percent must be 1 or more."
         if percent > self.max_invest(company):
             return f"Only {self.max_invest(company)}% of {company.name} is still available."
-        if self.company_value(company) <= 0:
-            return f"{company.name} has no value yet."
-        if self.shares_price(company, percent) > self.company.money:
+        if self.heritage_of(company) <= 0:
+            return f"{company.name} has nothing yet."
+        if self.invest_price(company, percent) > self.company.money:
             return "You don't have enough money."
         return None
 
@@ -627,7 +650,7 @@ class TurnDraft:
         problem = self.invest_problem(company, percent)
         if problem:
             return problem
-        self.actions.append(InvestIn(company, percent, self.shares_price(company, percent)))
+        self.actions.append(InvestIn(company, percent, self.invest_price(company, percent)))
         self._rebuild()
         return None
 
@@ -637,7 +660,10 @@ class TurnDraft:
             return "The percent must be 1 or more."
         if percent > self.my_share_of(company):
             return f"You only own {self.my_share_of(company)}% of {company.name}."
-        price = self.shares_price(company, percent)
+        controllers = self.control().controllers(self.original)
+        if controllers:
+            return f"{controllers[0].name} controls your company: it doesn't let you sell your shares."
+        price = self.sell_price(company, percent)
         if price > self.money_of(company):
             return f"{company.name} doesn't have enough money to pay you {price} €."
         self.actions.append(SellShares(company, percent, price))
@@ -651,7 +677,7 @@ class TurnDraft:
         owned = self.shareholders_of(self.original).get(holder, 0)
         if percent > owned:
             return f"{holder.name} only owns {owned}% of your company."
-        price = self.shares_price(self.original, percent)
+        price = self.buy_back_price(holder, percent)
         if price > self.company.money:
             return "You don't have enough money."
         self.actions.append(BuyBackShares(holder, percent, price))

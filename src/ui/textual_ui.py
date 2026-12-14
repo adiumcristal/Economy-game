@@ -26,6 +26,7 @@ from engine.companies import CompanyType
 from engine.buildings import Building, BuildingType, BUILDINGS, MAX_LEVEL, GoodsList, ToolsList, REQUIRED
 from engine.actions import BuildBuilding, BuyGood, SellGood
 from engine.companies import Company
+from engine.control import TAKEOVER_PREMIUM
 from engine.goods import GameGoodType, GoodType
 from ui.turn_draft import TurnDraft
 
@@ -281,6 +282,7 @@ class TurnScreen(Screen):
                     yield Button("Inventory", id="inventory")
                     yield Button("Other companies", id="companies")
                     yield Button("History", id="history")
+                    yield Button("Victories", id="victories")
                     yield Button("End turn", id="end_turn", variant="primary")
 
         yield Footer()
@@ -305,6 +307,8 @@ class TurnScreen(Screen):
                 self.app.push_screen(CompaniesScreen(self.game))
             case "history":
                 self.app.push_screen(HistoryScreen(self.game))
+            case "victories":
+                self.app.push_screen(VictoriesScreen(self.game))
             case "end_turn":
                 event.stop()
                 # Remove the notifications of this turn, so they don't pile
@@ -1411,14 +1415,19 @@ class CompaniesScreen(Screen):
         with Vertical(classes="plot_card owned"):
             with Horizontal(classes="plot_header"):
                 yield Static(f"{me.name} (you)", classes="plot_name")
-                yield Static(f"Value {format_money(draft.company_value(me))}", classes="plot_price")
+                yield Static(f"Heritage {format_money(draft.heritage_of(me))}", classes="plot_price")
+            controllers = draft.control().controllers(me)
+            if controllers:
+                yield Static(f"[b $warning]Controlled by {controllers[0].name}[/]: you can't sell shares, "
+                             f"and buying yourself free costs {int(TAKEOVER_PREMIUM * 100)}% more",
+                             classes="plot_meta")
             if not holders:
                 yield Static("Nobody owns part of your company.", classes="plot_meta")
             for holder, percent in holders.items():
                 yield Static(f"[b]{holder.name}[/] owns [b]{percent}%[/] of it", classes="plot_meta")
-                # Buy it back, by percent, at your current value
+                # Buy it back, by percent (fair price; more from your controller)
                 yield TradeRow(None, "buy_back_shares", 0, maximum=percent, order=holder,
-                               total_fn=lambda p: draft.shares_price(me, p), label="Buy back")
+                               total_fn=lambda p, h=holder: draft.buy_back_price(h, p), label="Buy back")
 
     def _company_row(self, company: Company):
         draft = self.game_app.turn_draft
@@ -1427,7 +1436,7 @@ class CompaniesScreen(Screen):
         with Vertical(classes=f"plot_card for_sale{selected}"):
             with Horizontal(classes="plot_header"):
                 yield Static(company.name, classes="plot_name")
-                yield Static(f"Value {format_money(draft.company_value(company))}", classes="plot_price")
+                yield Static(f"Heritage {format_money(draft.heritage_of(company))}", classes="plot_price")
             with Horizontal(classes="plot_footer"):
                 mine = draft.my_share_of(company)
                 yours = f"You own [b $accent]{mine}%[/]" if mine else "You don't own any of it"
@@ -1446,7 +1455,7 @@ class CompaniesScreen(Screen):
         with Vertical(classes="plot_card for_sale"):
             with Horizontal(classes="plot_header"):
                 yield Static("Shares", classes="plot_name")
-                yield Static(f"Value {format_money(draft.company_value(company))}", classes="plot_price")
+                yield Static(f"Heritage {format_money(draft.heritage_of(company))}", classes="plot_price")
             owners = ", ".join(f"{h.name} {p}%" for h, p in holders.items()) or "nobody"
             yield Static(f"Owned by: {owners}  ·  free: {draft.max_invest(company)}%", classes="plot_meta")
 
@@ -1459,11 +1468,11 @@ class CompaniesScreen(Screen):
             elif draft.max_invest(company) > 0:
                 yield Static("Invest (you get a part of its profit):", classes="building_line")
                 yield TradeRow(None, "invest", 0, maximum=draft.max_invest(company), order=company,
-                               total_fn=lambda p: draft.shares_price(company, p), label="Invest")
+                               total_fn=lambda p: draft.invest_price(company, p), label="Invest")
             if mine:
                 yield Static(f"You own [b $accent]{mine}%[/]. Sell it back to {company.name}:", classes="building_line")
                 yield TradeRow(None, "sell_shares", 0, maximum=mine, order=company,
-                               total_fn=lambda p: draft.shares_price(company, p), label="Sell")
+                               total_fn=lambda p: draft.sell_price(company, p), label="Sell")
 
         # Inventory: only with the debug option
         if self.game.game_config.debug_show_inventories:
@@ -1584,6 +1593,59 @@ class HistoryScreen(Screen):
         yield Footer()
 
 
+class VictoriesScreen(Screen):
+    """Who is winning each victory: one column per victory, with the
+    ranking of the companies (as they were at the start of this turn)."""
+
+    def __init__(self, game: Game):
+        super().__init__()
+        self.game = game
+
+    @property
+    def game_app(self) -> "MarketConqueror":
+        return cast("MarketConqueror", self.app)
+
+    def compose(self):
+        you = self.game_app.turn_draft.original
+        yield Header()
+        with Horizontal(id="victories_columns"):
+            for standing in self.game.victory_standings():
+                with VerticalScroll(classes="plots_column") as column:
+                    column.border_title = f"Victory by {standing.name.lower()}"
+                    yield Static(standing.how, classes="form_hint")
+                    if standing.target:
+                        yield Static(f"Target: [b $accent]{format_money(standing.target)}[/]",
+                                     classes="victory_status")
+                    if standing.status:
+                        yield Static(standing.status, classes="victory_status")
+                    yield from self._ranking(standing, you)
+        with Horizontal(id="plots_bar"):
+            yield Static("Values at the start of this turn", id="bar_status")
+            yield Button("Back", id="back")
+        yield Footer()
+
+    def _ranking(self, standing, you):
+        for position, (company, score) in enumerate(standing.ranking, start=1):
+            classes = "plot_card victory_rank " + ("winner" if position == 1 else "owned")
+            if company is you:
+                classes += " you"
+            with Vertical(classes=classes):
+                with Horizontal(classes="plot_header"):
+                    name = f"{position}. {company.name}" + ("  [$text-muted](you)[/]" if company is you else "")
+                    yield Static(name, classes="plot_name")
+                    yield Static(format_money(score), classes="plot_price")
+                if company in standing.details:
+                    yield Static(standing.details[company], classes="plot_meta")
+                if standing.target:
+                    percent = max(0, min(100, score * 100 // standing.target))
+                    with Horizontal(classes="victory_progress_row"):
+                        bar = ProgressBar(total=100, show_eta=False, show_percentage=False,
+                                          classes="victory_progress")
+                        bar.progress = percent
+                        yield bar
+                        yield Static(f"{percent}%", classes="victory_percent")
+
+
 class VictoryScreen(Screen[None]):
     """End of the game: the winner and the ranking with each heritage."""
 
@@ -1602,6 +1664,7 @@ class VictoryScreen(Screen[None]):
                 how = {
                     "heritage": "the highest total heritage when the last round is over",
                     "wealth": "the first to reach the heritage needed to win",
+                    "investment": "kept enough of every company for the rounds needed",
                 }.get(task.victory, task.victory)
                 yield Static(f"Victory by {task.victory}: {how}.", classes="form_hint")
                 for position, (company, parts) in enumerate(task.ranking, start=1):

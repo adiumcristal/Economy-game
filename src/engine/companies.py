@@ -54,6 +54,9 @@ class Company:
         # Goods the company owns: {good: amount}. A good that isn't in the
         # dict is the same as having 0 of it.
         self.inventory: dict[GameGoodType, int] = dict(inventory) if inventory else {}
+        # Bots only: how it plays. "investor" bots try to win by investment
+        # (taking control of the other companies, see engine/control.py)
+        self.strategy: str = ""
 
     @property
     def money(self) -> int:
@@ -91,6 +94,7 @@ class Company:
         new_company.production_bonus = self.production_bonus
         new_company.buy_discount = self.buy_discount
         new_company.sell_bonus = self.sell_bonus
+        new_company.strategy = self.strategy
         return new_company
 
     def buy_price(self, price: int) -> int:
@@ -105,21 +109,24 @@ class Company:
         """How many units of a good the company has (0 if none)."""
         return self.inventory.get(good, 0)
 
-    def calculate_value(self, market=None) -> int:
-        """Value of the company: its plots plus its goods at the exterior
-        market price (money doesn't count). Without a market, only plots."""
-        total_value = 0
-
-        for plot in self.plots:
-            total_value += plot.price
-
-        if market is not None:
-            for good, amount in self.inventory.items():
-                total_value += market.price(good) * amount
-
-        return total_value
-
     @property
     def owned_by_others(self) -> int:
         """Percent of this company owned by other companies."""
         return sum(self.shareholders.values())
+
+
+def own_heritage(company: Company, market, money: int | None = None) -> dict[str, int]:
+    """Everything a company owns except its shares of other companies:
+    money, plots, buildings (the materials spent on them, upgrades included)
+    and goods, at market price. `money` replaces the company's money (e.g.
+    counting this turn's share deals)."""
+    buildings = 0
+    for plot in company.plots:
+        for building in plot.buildings:
+            buildings += sum(market.price(g) * n for g, n in building.materials_spent())
+    return {
+        "money": company.money if money is None else money,
+        "plots": sum(plot.price for plot in company.plots),
+        "buildings": buildings,
+        "goods": sum(market.price(g) * n for g, n in company.inventory.items()),
+    }

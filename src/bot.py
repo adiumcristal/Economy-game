@@ -14,6 +14,14 @@ decides the actions itself, with simple but sensible logic:
 7. Invests in companies that earn a lot for what they're worth, or buys
    back its own shares.
 
+Victory by investment (see engine/control.py):
+- "investor" bots (some of them, chosen when the game starts) save money
+  to take control (50%) of the cheapest company they don't control yet,
+  and stop building while they save.
+- A controlled bot first tries to buy itself free (paying the takeover
+  premium); if it can't, it invests for its controller: it takes control
+  of other companies with its money, so control spreads in chains.
+
 The level (1-5) makes bots smarter: less randomness in their choices and
 less money left idle. Level 3 has no advantages (like a player); lower
 levels have disadvantages and higher ones advantages (production, prices),
@@ -27,6 +35,7 @@ import random
 
 from engine.buildings import BUILDINGS, Building, BuildingType
 from engine.companies import Company, DIVIDEND_RATE
+from engine.control import CONTROL_PERCENT
 from engine.goods import GameGoodType
 from ui.turn_draft import TurnDraft
 
@@ -41,11 +50,28 @@ def set_bot_advantages(company: Company, level: int) -> None:
     company.sell_bonus = 0.03 * (level - 3)
 
 
+# Victory by investment (tuned with tools/simulate.py)
+# An investor saves for a takeover when it costs at most this many times its
+# own heritage
+SAVE_RATIO = 1.0
+# Each turn, a controlled bot that can afford it buys itself free with this
+# chance per level (level 3: 30%)
+ESCAPE_CHANCE_PER_LEVEL = 0.10
+# Money a bot always keeps when investing for a takeover
+TAKEOVER_KEEP = 50_000
+
+
 class Bot:
-    def __init__(self, draft: TurnDraft, level: int, rng: random.Random, rounds_left: int = 500):
+    def __init__(self, draft: TurnDraft, level: int, rng: random.Random, rounds_left: int = 500,
+                 investment_rounds: int = 0):
         self.draft = draft
         self.level = level
         self.rng = rng
+        self.rounds_left = rounds_left
+        # Rounds needed to win by investment (0 = that victory is off)
+        self.investment_rounds = investment_rounds
+        # An investor saving for a takeover doesn't build (see play)
+        self.saving = False
         # An investment is worth it if it pays itself back well before the
         # end of the game: the longer the game still is, the more patient
         self.max_payback = max(20, rounds_left / 3)
@@ -94,6 +120,11 @@ class Bot:
     def play(self) -> None:
         self.turn_on_buildings()
         self.sell_surplus()
+        self.play_control()
+        if self.saving:
+            # Saving for a takeover: no new buildings, plots or investments
+            self.mine()
+            return
         for _ in range(3):  # a few buildings per turn at most
             if not self.build_best():
                 break
@@ -254,9 +285,13 @@ class Bot:
         if self.spare_money < 500_000:
             return
         me = self.draft.original
-        # First, buy back its own company if someone owns part of it
+        control = self.draft.control()
+        # First, buy back its own company if someone owns part of it (not
+        # from its controller: that's play_control's job)
         for holder, percent in self.draft.shareholders_of(me).items():
-            while percent > 0 and self.draft.shares_price(me, percent) > self.spare_money // 2:
+            if control.holder_is_controller(me, holder):
+                continue
+            while percent > 0 and self.draft.buy_back_price(holder, percent) > self.spare_money // 2:
                 percent -= 1
             if percent > 0:
                 self.draft.buy_back_shares(holder, percent)
@@ -265,20 +300,106 @@ class Bot:
         for company in self.draft.companies:
             if company is me or self.draft.max_invest(company) <= 0:
                 continue
-            value = self.draft.company_value(company)
-            if value <= 0:
+            price = self.draft.invest_price(company, 1)  # 1%
+            if price <= 0:
                 continue
             profit = sum(max(0.0, self.profit_per_turn(plot, b.building_type, b.level))
                          for plot in company.plots for b in plot.buildings if not b.under_construction)
             # Money it'd get each turn per euro invested
-            yield_per_euro = profit * DIVIDEND_RATE / value
+            yield_per_euro = profit * DIVIDEND_RATE / 100 / price
             if yield_per_euro > 0.02 / self.level:
                 options.append((yield_per_euro * self.noise(), company))
         if not options:
             return
         _, company = max(options, key=lambda o: o[0])
         budget = self.spare_money * (0.1 + 0.05 * self.level)
-        percent = min(self.draft.max_invest(company),
-                      int(budget / max(1, self.draft.company_value(company)) * 100))
+        percent = min(self.draft.max_invest(company), 49 - self.draft.my_share_of(company))
+        while percent >= 1 and self.draft.invest_price(company, percent) > budget:
+            percent -= 1
         if percent >= 1:
             self.draft.invest(company, percent)
+
+    # ---------- Victory by investment ----------
+
+    def play_control(self) -> None:
+        """Takeovers: escape from a controller, invest for it, or (investors)
+        take control of other companies."""
+        self.saving = False
+        if not self.investment_rounds:
+            return
+        me = self.draft.original
+        control = self.draft.control()
+        boss = control.top_controller(me)
+        if boss is not None and boss is not me:
+            if not self.try_escape():
+                self.take_over_for(boss, save=False)
+        elif self.company.strategy == "investor":
+            # Only worth it if there's time to keep the control long enough
+            if self.rounds_left > self.investment_rounds:
+                self.take_over_for(me, save=True)
+
+    def try_escape(self) -> bool:
+        """Buy back enough of its shares from its controllers to be free."""
+        me = self.draft.original
+        control = self.draft.control()
+        if self.rng.random() > ESCAPE_CHANCE_PER_LEVEL * self.level:
+            return False
+        stake = max(control.stake(x, me) for x in control.controllers(me))
+        to_free = stake - (CONTROL_PERCENT - 1)
+        plan = []
+        cost = 0
+        for holder, percent in self.draft.shareholders_of(me).items():
+            if to_free <= 0:
+                break
+            if control.holder_is_controller(me, holder):
+                n = min(percent, to_free)
+                plan.append((holder, n))
+                cost += self.draft.buy_back_price(holder, n)
+                to_free -= n
+        if to_free > 0 or cost > self.company.money - TAKEOVER_KEEP:
+            return False
+        for holder, n in plan:
+            self.draft.buy_back_shares(holder, n)
+        return True
+
+    def takeover_options(self, owner: Company) -> list[tuple[int, Company, int, int]]:
+        """Companies `owner` could take control of with this bot's money:
+        (cost, company, percent to buy, its shares of this bot to buy back
+        first: you can't invest in a company that owns part of you)."""
+        me = self.draft.original
+        control = self.draft.control()
+        options = []
+        for target in self.draft.companies:
+            if target is owner or target is me or target in control.controlled[owner]:
+                continue
+            need = CONTROL_PERCENT - control.stake(owner, target)
+            if need <= 0 or self.draft.max_invest(target) < need:
+                continue
+            blocking = self.draft.shareholders_of(me).get(target, 0)
+            cost = self.draft.invest_price(target, need)
+            if blocking:
+                if control.holder_is_controller(me, target):
+                    continue
+                cost += self.draft.buy_back_price(target, blocking)
+            options.append((cost, target, need, blocking))
+        return sorted(options, key=lambda o: o[0])
+
+    def take_over_for(self, owner: Company, save: bool) -> None:
+        """Take control of the cheapest companies it can afford, for `owner`
+        (itself, or its controller). With `save`, if the next one is too
+        expensive but not too much, save money for it."""
+        for _ in range(len(self.draft.companies)):
+            options = self.takeover_options(owner)
+            if not options:
+                return
+            cost, target, need, blocking = options[0]
+            if cost > self.company.money - TAKEOVER_KEEP:
+                if save:
+                    own = self.draft.heritage_of(self.draft.original)
+                    self.saving = cost <= own * SAVE_RATIO
+                return
+            if blocking and self.draft.buy_back_shares(target, blocking):
+                return
+            if self.draft.invest(target, need):
+                return
+
