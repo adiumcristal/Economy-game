@@ -397,9 +397,23 @@ class Bot:
                 if save:
                     own = self.draft.heritage_of(self.draft.original)
                     self.saving = cost <= own * SAVE_RATIO
+                elif not blocking:
+                    # Investing for its controller: buy what it can of that
+                    # company. The shares of the whole group add up, so the
+                    # controlled companies take control together
+                    self.buy_part(target, need)
                 return
             if blocking and self.draft.buy_back_shares(target, blocking):
                 return
             if self.draft.invest(target, need):
                 return
+
+    def buy_part(self, target: Company, need: int) -> None:
+        """Buy as much of `need`% of `target` as its money allows."""
+        budget = self.company.money - TAKEOVER_KEEP
+        percent = need - 1
+        while percent >= 1 and self.draft.invest_price(target, percent) > budget:
+            percent = percent * 2 // 3 if percent > 3 else percent - 1
+        if percent >= 1:
+            self.draft.invest(target, percent)
 

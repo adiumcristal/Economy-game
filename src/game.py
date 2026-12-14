@@ -54,9 +54,13 @@ class GameConfig:
 # in proportion: the economy grows faster and faster, so the targets were
 # measured with bots (tools/simulate.py --preset N). To add a preset (e.g.
 # 750 or 1000 rounds), add a line and tune it with that tool.
+# Measured with 7 level 3 bots (wealth target: about 1.3-1.5 times the
+# heritage of the usual winner; investment: won in about a third of the games
+# or less, a bit more often in shorter games):
+#   100 rounds: investment wins 36% · 250: 30% · 500: 25%
 PRESETS: dict[int, dict[str, int]] = {
-    100: {"wealth_target": 100_000_000, "investment_rounds": 10},
-    250: {"wealth_target": 600_000_000, "investment_rounds": 20},
+    100: {"wealth_target": 100_000_000, "investment_rounds": 18},
+    250: {"wealth_target": 600_000_000, "investment_rounds": 32},
     500: {"wealth_target": 2_500_000_000, "investment_rounds": 40},
 }
 DEFAULT_PRESET = 500
