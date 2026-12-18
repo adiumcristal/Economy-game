@@ -28,6 +28,11 @@ class Good:
 class GameGoodType(Enum):
     """The goods the game has. Data (price, type...) comes from goods.csv."""
 
+    # Members are only ever compared by identity: the default object hash
+    # (in C) is much faster than Enum's (in Python), and goods are dict keys
+    # everywhere (inventories, prices...)
+    __hash__ = object.__hash__
+
     IRON = auto()
     COPPER = auto()
     DIAMOND = auto()
@@ -53,6 +58,19 @@ class GameGoodType(Enum):
     ELECTRONICS = auto()
     MEDICINE = auto()
     WATCHES = auto()
+    PAPER = auto()
+    BOOKS = auto()
+    BEER = auto()
+    CHEMICALS = auto()
+    OIL = auto()
+    PLASTIC = auto()
+    SOFTWARE = auto()
+    WINE = auto()
+    COTTON = auto()
+    FABRIC = auto()
+    CEMENT = auto()
+    CARS = auto()
+    ROBOTS = auto()
 
     @property
     def good(self) -> Good:

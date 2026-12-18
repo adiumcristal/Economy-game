@@ -7,6 +7,15 @@ from enum import Enum, auto
 DIVIDEND_RATE = 0.45
 
 
+def scale_bonus(company, building_type) -> float:
+    """engine.finance.scale_bonus, imported the first time it's used
+    (finance imports this module). Asked for millions of times: an import
+    inside production_boost was a good part of its time."""
+    global scale_bonus
+    from engine.finance import scale_bonus
+    return scale_bonus(company, building_type)
+
+
 class CompanyType(Enum):
     PLAYER = auto()
     BOT = auto()
@@ -31,6 +40,20 @@ class Company:
         self._money: int = money
         self._plots: list[Plot] = plots if plots is not None else []
         self.type:CompanyType = type
+        # Technologies (see engine/technology.py): the ones researched, the
+        # one being researched (or None), points put in each one so far, and
+        # points left over from the last one finished (for the next one)
+        self.researched: set = set()
+        self.research = None
+        self.research_progress: dict = {}
+        self.research_bank: int = 0
+        # Points paid for this turn (FundResearch), added at the end of it
+        self.funded_points: int = 0
+        # Its turns left before it can sabotage again (see SABOTAGE_COOLDOWN)
+        self.sabotage_cooldown: int = 0
+        # Profit (income - spending) of its last turn (None before its first)
+        self.last_profit: int | None = None
+        self._effects_src = None
         # Manpower available each turn to build. It doesn't carry over:
         # every turn starts with the full amount again
         # (every plot gives some, plus its magnificent buildings: see
@@ -62,6 +85,18 @@ class Company:
         self.strategy: str = ""
         # Bots only: magnificent building it's saving money for (or None)
         self.magnificent_goal = None
+
+    def __getstate__(self):
+        # Caches aren't saved (they hold objects compared with `is`)
+        return {k: v for k, v in self.__dict__.items() if k not in ("_effects_src", "_unlocked")}
+
+    def __setstate__(self, state):
+        # Saves made before a field existed get its default
+        state.setdefault("funded_points", 0)
+        state.setdefault("sabotage_cooldown", 0)
+        state.setdefault("last_profit", None)
+        self.__dict__.update(state)
+        self._effects_src = None
 
     @property
     def money(self) -> int:
@@ -101,13 +136,46 @@ class Company:
         new_company.strategy = self.strategy
         new_company.debt = self.debt
         new_company.magnificent_goal = self.magnificent_goal
+        new_company.researched = set(self.researched)
+        new_company.research = self.research
+        new_company.research_progress = dict(self.research_progress)
+        new_company.research_bank = self.research_bank
+        new_company.sabotage_cooldown = self.sabotage_cooldown
         return new_company
 
     @property
     def effects(self):
-        """Boosts of its finished magnificent buildings (engine/magnificent.py)."""
-        from engine.magnificent import effects_of
-        return effects_of(self)
+        """Boosts of its finished magnificent buildings (engine/magnificent.py)
+        and of its technologies (engine/technology.py)."""
+        from engine.magnificent import effects_of, Effects
+        building = effects_of(self)
+        tech = self.unlocked[2]
+        src = self._effects_src
+        if src is None or src[0] is not building or src[1] is not tech:
+            total = Effects()
+            total.add(building)
+            total.add(tech)
+            # Keeping the sources alive, `is` can't match a new object by mistake
+            self._effects_src = src = (building, tech, total)
+        return src[2]
+
+    @property
+    def unlocked(self):
+        """(goods, buildings, effects) its technologies give."""
+        # Cached: technologies are only ever added, so the count is enough
+        cached = self.__dict__.get("_unlocked")
+        if cached is None or cached[0] != len(self.researched):
+            from engine.technology import unlocked
+            cached = self._unlocked = (len(self.researched), unlocked(self.researched))
+        return cached[1]
+
+    def has_good(self, good: GameGoodType) -> bool:
+        """The good is unlocked (it can be bought and mined)."""
+        return good in self.unlocked[0]
+
+    def can_use(self, building_type) -> bool:
+        """The building is unlocked (it can be built)."""
+        return building_type in self.unlocked[1]
 
     @property
     def manpower_per_turn(self) -> int:
@@ -121,7 +189,6 @@ class Company:
         """Its own production bonus for a type of building: bots' level,
         magnificent buildings and economies of scale (the plot's features
         are added apart)."""
-        from engine.finance import scale_bonus
         return (self.production_bonus + self.effects.production_for(building_type.category)
                 + scale_bonus(self, building_type))
 
@@ -151,7 +218,7 @@ def own_heritage(company: Company, market, money: int | None = None) -> dict[str
     buildings = 0
     for plot in company.plots:
         for building in plot.buildings:
-            buildings += sum(market.price(g) * n for g, n in building.materials_spent())
+            buildings += building.materials_value(market)
     return {
         "money": company.money if money is None else money,
         "plots": sum(plot.price for plot in company.plots),

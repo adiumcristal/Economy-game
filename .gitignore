@@ -5,3 +5,4 @@ venv/
 
 # LibreOffice lock files
 .~lock.*#
+saves/

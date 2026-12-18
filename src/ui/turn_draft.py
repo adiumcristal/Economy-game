@@ -8,8 +8,8 @@ handed to Game when the turn ends.
 from engine.actions import (Action, BuyPlot, SellPlot, BuildBuilding, BuyGood, SellGood, InvestIn,
                             SellShares, BuyBackShares, UpgradeBuilding, SetBuildingOptions,
                             MineResource, ExpandPlot, Sabotage, PrepareSabotage, ProtectBuilding,
-                            HireWorkers, TakeLoan, RepayLoan)
-from engine.sabotage import SABOTAGE_CHANCE, sabotage_cost, sabotage_loot
+                            HireWorkers, TakeLoan, RepayLoan, SetResearch, FundResearch)
+from engine.sabotage import SABOTAGE_CHANCE, SABOTAGE_COOLDOWN, sabotage_cost, sabotage_loot
 from engine.buildings import REQUIRED, ToolsList
 import math
 from engine.buildings import Building, upgrade_type
@@ -24,6 +24,7 @@ from engine import finance
 from engine.goods import GameGoodType
 from engine.market import Market, Listing
 from engine.plots import Plot, price_for_owner
+from engine import technology
 
 
 def _contains(plots: list[Plot], plot: Plot) -> bool:
@@ -123,16 +124,24 @@ class TurnDraft:
 
     def pending_builds(self, plot: Plot) -> list[BuildBuilding]:
         """Buildings ordered this turn on this plot (not built yet)."""
-        return [a for a in self.actions if isinstance(a, BuildBuilding) and a.plot is plot]
+        key = ("builds", id(plot), len(self.actions))
+        cache = self._cache
+        if key not in cache:
+            cache[key] = [a for a in self.actions if isinstance(a, BuildBuilding) and a.plot is plot]
+        return cache[key]
 
     def used_space(self, plot: Plot) -> int:
         """Space taken on the plot: its buildings (with their upgrades),
         buildings ordered this turn and upgrades ordered this turn."""
+        key = ("space", id(plot), len(self.actions))
+        if key in self._cache:
+            return self._cache[key]
         built = sum(b.space for b in plot.buildings)
         pending = sum(a.building_type.size for a in self.pending_builds(plot))
         upgrades = sum(math.ceil(a.building.building_type.size / 2) for a in self.actions
                        if isinstance(a, UpgradeBuilding) and any(a.building is b for b in plot.buildings))
-        return built + pending + upgrades
+        self._cache[key] = built + pending + upgrades
+        return self._cache[key]
 
     # ---------- Plot expansions ----------
 
@@ -145,7 +154,8 @@ class TurnDraft:
 
     def expansion_cost(self, plot: Plot) -> int:
         """What the next expansion of this plot costs (after this turn's ones)."""
-        return plot.expansion_cost(self.pending_expansions(plot))
+        discount = self.company.effects.expand
+        return round(plot.expansion_cost(self.pending_expansions(plot)) * (1 - discount))
 
     def expand(self, plot: Plot) -> str | None:
         """+1 space to one of your plots. None if it worked, else the reason."""
@@ -181,16 +191,115 @@ class TurnDraft:
         """Order a sabotage (resolved at the end of the turn)."""
         if target is self.original:
             return "You can't sabotage yourself."
+        if not self.can_sabotage:
+            return self.sabotage_locked_reason()
         if building.building_type.is_magnificent:
             return "A magnificent building can't be sabotaged at once: prepare a sabotage."
         if self.pending_sabotage(building):
             return "You're already sabotaging it this turn."
+        wait = self.sabotage_wait
+        if wait:
+            return wait
         cost = self.sabotage_cost(building)
         if cost > self.company.money:
             return "You don't have enough money."
         self.actions.append(Sabotage(target, plot, building, cost))
         self._rebuild()
         return None
+
+    @property
+    def can_sabotage(self) -> bool:
+        """Sabotage is unlocked by a technology (SABOTAGE effect)."""
+        return self.company.effects.sabotage
+
+    @property
+    def sabotage_wait(self) -> str | None:
+        """Why it can't sabotage now (one sabotage, then a wait), or None."""
+        if any(isinstance(a, Sabotage) for a in self.actions):
+            return f"One sabotage per turn (then wait {SABOTAGE_COOLDOWN} rounds)."
+        left = self.original.sabotage_cooldown
+        if left > 0:
+            return f"Your saboteurs are lying low: you can sabotage again in {left} rounds."
+        return None
+
+    @staticmethod
+    def sabotage_locked_reason() -> str:
+        techs = [t.name for t in technology.TECHNOLOGIES if t.effects.sabotage]
+        return f"Research {' or '.join(techs)} to sabotage."
+
+    # ---------- Technologies (see engine/technology.py) ----------
+
+    @property
+    def research(self):
+        """Technology being researched, counting this turn's choice."""
+        for a in reversed(self.actions):
+            if isinstance(a, SetResearch):
+                return a.technology
+        return self.original.research
+
+    def research_problem(self, tech) -> str | None:
+        if tech in self.original.researched:
+            return "It's already researched."
+        missing = [t.name for t in tech.requires if t not in self.original.researched]
+        if missing:
+            return f"Research {', '.join(missing)} first."
+        return None
+
+    def set_research(self, tech) -> str | None:
+        """Research `tech` from now on (None: research nothing)."""
+        if tech is not None:
+            problem = self.research_problem(tech)
+            if problem:
+                return problem
+        self.actions = [a for a in self.actions if not isinstance(a, SetResearch)]
+        if tech is not self.original.research:
+            self.actions.append(SetResearch(tech))
+        return None
+
+    def research_points(self) -> int:
+        """Technology points expected at the end of this turn: the base, the
+        technologies' and magnificent buildings' TECH effect and the active
+        research buildings (if they get their inputs)."""
+        total = technology.BASE_POINTS + self.company.effects.tech
+        for plot in self.company.plots:
+            for building in plot.buildings:
+                if not building.building_type.research or building.under_construction:
+                    continue
+                if self.options_of(building)[0]:
+                    total += Building.research_at(building.building_type, building.level,
+                                                  self.boost(plot, building.building_type))
+        return int(total)
+
+    @property
+    def funded(self) -> int:
+        """Technology points paid for this turn."""
+        return sum(a.points for a in self.actions if isinstance(a, FundResearch))
+
+    def fund_cost(self, points: int) -> int:
+        """What funding `points` more technology points costs now."""
+        return technology.fund_cost(len(self.original.researched), self.funded, points)
+
+    def fund_limit(self) -> int:
+        """Points that can still be paid for this turn: as many as you make."""
+        return max(0, self.research_points() - self.funded)
+
+    def fund(self, points: int) -> str | None:
+        """Pay for extra technology points this turn. None if it worked."""
+        if self.research is None:
+            return "Choose a technology to research first."
+        if points <= 0:
+            return "The amount must be 1 or more."
+        if points > self.fund_limit():
+            return f"At most {self.fund_limit()} more points this turn (as many as you make)."
+        cost = self.fund_cost(points)
+        if cost > self.company.money:
+            return "You don't have enough money."
+        self.actions.append(FundResearch(points, cost))
+        self._rebuild()
+        return None
+
+    def tech_progress(self, tech) -> int:
+        return self.original.research_progress.get(tech, 0)
 
     # ---------- Magnificent buildings (see engine/magnificent.py) ----------
 
@@ -253,6 +362,8 @@ class TurnDraft:
         """Start preparing the sabotage of a magnificent building."""
         if target is self.original:
             return "You can't sabotage yourself."
+        if not self.can_sabotage:
+            return self.sabotage_locked_reason()
         if not building.building_type.is_magnificent:
             return "Only magnificent buildings need a prepared sabotage."
         if building.under_construction:
@@ -422,7 +533,17 @@ class TurnDraft:
         total += (amount - helped) * rtype.manpower
         return round_half_up(total), used
 
+    def locked_good_reason(self, good: GameGoodType) -> str | None:
+        """Why a good can't be bought or mined yet (None if it can)."""
+        if self.company.has_good(good):
+            return None
+        tech = technology.GOOD_TECH.get(good)
+        return f"Research {tech.name} to get {good.good.name}." if tech else f"{good.good.name} is locked."
+
     def mining_problem(self, resource, amount: int, use_tools: bool) -> str | None:
+        locked = self.locked_good_reason(resource.resource_type.resource.good)
+        if locked:
+            return locked
         if amount <= 0:
             return "The amount must be 1 or more."
         if amount > self.resource_left(resource):
@@ -448,6 +569,9 @@ class TurnDraft:
 
     def build_problem(self, plot: Plot, building_type: BuildingType) -> str | None:
         """Why this building can't be built here, or None if it can."""
+        if not self.company.can_use(building_type):
+            tech = technology.BUILDING_TECH.get(building_type)
+            return f"Research {tech.name if tech else '?'} first."
         if not self.can_build_type(plot, building_type):
             return f"There's already a {building_type.name} on this plot."
         if building_type.is_magnificent:
@@ -704,6 +828,9 @@ class TurnDraft:
         Returns None if it worked, or the reason it didn't."""
         if amount <= 0:
             return "The amount must be 1 or more."
+        locked = self.locked_good_reason(good)
+        if locked:
+            return locked
         if not exterior:
             available = self.listing_available(listing)
             if amount > available:
@@ -879,6 +1006,8 @@ class TurnDraft:
         plus the actions. Calculating it from scratch (instead of adding and
         subtracting on every click) means cancelling always leaves everything
         exactly as it was."""
+        # Cached answers (used space...) are only valid until the next change
+        self._cache: dict = {}
         bought, sold = self.bought, self.sold
 
         self.company.money = (
@@ -894,7 +1023,8 @@ class TurnDraft:
             - sum(a.price for a in self.actions if isinstance(a, BuyBackShares))
             # Expansions and sabotages are paid now
             - sum(a.cost for a in self.actions
-                  if isinstance(a, (ExpandPlot, Sabotage, PrepareSabotage, ProtectBuilding, HireWorkers)))
+                  if isinstance(a, (ExpandPlot, Sabotage, PrepareSabotage, ProtectBuilding, HireWorkers,
+                                    FundResearch)))
             # Loans
             + sum(a.amount for a in self.actions if isinstance(a, TakeLoan))
             - sum(a.amount for a in self.actions if isinstance(a, RepayLoan))

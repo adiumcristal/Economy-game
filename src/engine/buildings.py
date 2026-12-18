@@ -31,11 +31,14 @@ class BuildingCategory(Enum):
     PRIMARY: uses no inputs (farms, mines...).
     SECONDARY: uses inputs and makes capital goods (steel, planks...).
     TERTIARY: uses inputs and makes consumer goods (bread, clothes...).
+    RESEARCH: uses inputs and makes technology points instead of goods
+    (Research column, see engine/technology.py).
     MAGNIFICENT: unique in the game, extremely expensive; produces a lot and
     gives its owner boosts (see engine/magnificent.py)."""
     PRIMARY = "Primary"
     SECONDARY = "Secondary"
     TERTIARY = "Tertiary"
+    RESEARCH = "Research"
     MAGNIFICENT = "Magnificent"
 
     @property
@@ -48,7 +51,7 @@ class BuildingType:
 
     def __init__(self, name: str, materials: GoodsList, tools: ToolsList, manpower: int,
                  inputs: GoodsList, outputs: GoodsList, size: int,
-                 category: BuildingCategory = BuildingCategory.PRIMARY) -> None:
+                 category: BuildingCategory = BuildingCategory.PRIMARY, research: int = 0) -> None:
         self.name: str = name
         self.category: BuildingCategory = category
         self.materials: GoodsList = materials  # spent to build it
@@ -57,14 +60,24 @@ class BuildingType:
         self.inputs: GoodsList = inputs        # consumed when producing
         self.outputs: GoodsList = outputs      # produced
         self.size: int = size
+        # Technology points per turn it makes (research buildings), at level 1
+        self.research: int = research
         # The costs in buildings.csv (materials and manpower above can be
         # scaled for a game, see apply_cost_factors)
         self.base_materials: GoodsList = list(materials)
         self.base_manpower: int = manpower
         self.base_outputs: GoodsList = list(outputs)
+        # Era scale (see engine/technology.py, ERA_SCALE): later buildings
+        # cost and produce much more. 1 for the early ones
+        self.era_scale: int = 1
         # Magnificent: its size in this game (set when it appears, see
         # Game._unlock_magnificent): materials and outputs x this
         self.scale: float = 1.0
+
+    def __reduce__(self):
+        # Saved by name: a loaded game uses the game's own BuildingType
+        # objects (see engine/save.py)
+        return (building_type_named, (self.name,))
 
     @property
     def is_magnificent(self) -> bool:
@@ -100,6 +113,8 @@ class BuildingType:
 class GameBuildingTypes(Enum):
     """The buildings the game has. Data comes from buildings.csv."""
 
+    __hash__ = object.__hash__   # faster (see GameGoodType)
+
     CROPS = auto()
     MINE = auto()
     STEEL_FACTORY = auto()
@@ -119,6 +134,26 @@ class GameBuildingTypes(Enum):
     ELECTRONICS_FACTORY = auto()
     PHARMA_LAB = auto()
     WATCHMAKER = auto()
+    PAPER_MILL = auto()
+    BREWERY = auto()
+    IRON_MINE = auto()
+    PRINTING_PRESS = auto()
+    COPPER_MINE = auto()
+    CHEMICAL_PLANT = auto()
+    OIL_WELL = auto()
+    PLASTICS_FACTORY = auto()
+    SOFTWARE_STUDIO = auto()
+    VINEYARD = auto()
+    COTTON_FARM = auto()
+    TEXTILE_MILL = auto()
+    CEMENT_PLANT = auto()
+    CAR_FACTORY = auto()
+    ROBOTICS_FACTORY = auto()
+    # Research: they make technology points (see engine/technology.py)
+    LIBRARY = auto()
+    UNIVERSITY = auto()
+    LABORATORY = auto()
+    RESEARCH_CENTER = auto()
     # Magnificent: only one of each in the whole game
     SPACE_LAUNCH_CENTER = auto()
     GRAND_DAM = auto()
@@ -132,6 +167,14 @@ class GameBuildingTypes(Enum):
     @property
     def building(self) -> BuildingType:
         return BUILDINGS[self]
+
+
+def building_type_named(name: str) -> "BuildingType":
+    """The BuildingType with this name (loading saved games)."""
+    for building_type in BUILDINGS.values():
+        if building_type.name == name:
+            return building_type
+    raise ValueError(f"Unknown building '{name}' in the saved game")
 
 
 # Which CSV is being read, for error messages (resources.py changes it)
@@ -246,6 +289,13 @@ def _check_category(building_type: BuildingType) -> None:
     category, name = building_type.category, building_type.name
     if category is BuildingCategory.MAGNIFICENT:
         return
+    if category is BuildingCategory.RESEARCH:
+        if not building_type.inputs or building_type.outputs or building_type.research <= 0:
+            raise ValueError(f"buildings.csv, '{name}': a RESEARCH building needs inputs, "
+                             f"no outputs and a Research value above 0")
+        return
+    if building_type.research:
+        raise ValueError(f"buildings.csv, '{name}': only RESEARCH buildings have a Research value")
     if category is BuildingCategory.PRIMARY:
         if building_type.inputs:
             raise ValueError(f"buildings.csv, '{name}': a PRIMARY building can't have inputs")
@@ -284,6 +334,7 @@ def load_buildings(path: Path = buildings_path) -> dict[GameBuildingTypes, Build
                 outputs=_parse_goods_list(row["Outputs"] or "", name, "Outputs"),
                 size=_parse_int(row["Size"] or "", name, "Size"),
                 category=_parse_category(row.get("Category") or "", name),
+                research=_parse_int(row.get("Research") or "0", name, "Research"),
             )
             _check_category(buildings[member])
 
@@ -325,19 +376,20 @@ def _apply(building_type: BuildingType) -> None:
     building_type.outputs = [(g, round(n * scale, 2)) for g, n in building_type.base_outputs]
 
 
-MAX_LEVEL = 4               # level 1 + 3 upgrades
+MAX_LEVEL = 10              # level 1 + 9 upgrades
 # Each upgrade takes half the building's size (rounded up) of extra space.
 
 # Size of the building at each level: it multiplies its outputs AND its
 # inputs (an upgrade makes the whole building bigger). Each upgrade adds
-# less than the previous one: +0.5, +0.4, +0.3
-LEVEL_MULTIPLIERS = {1: 1.0, 2: 1.5, 3: 1.9, 4: 2.2}
+# less than the previous one: +0.5, +0.4, +0.3, +0.3, +0.27 ... +0.15
+LEVEL_MULTIPLIERS = {1: 1.0, 2: 1.5, 3: 1.9, 4: 2.2, 5: 2.5, 6: 2.77, 7: 3.01, 8: 3.22, 9: 3.40, 10: 3.55}
 
 # What upgrading TO a level costs, as a part of what building it costs
 # (materials and manpower). Each upgrade costs more than the previous one.
 # Together with the smaller gains, each upgrade pays off worse than the
-# previous one: it's only worth it on a good plot (features multiply it)
-UPGRADE_COST_FACTORS = {2: 0.6, 3: 0.8, 4: 1.0}
+# previous one: the high levels are only worth it on a good plot (features
+# multiply them) or with a lot of money to spare
+UPGRADE_COST_FACTORS = {2: 0.6, 3: 0.8, 4: 1.0, 5: 1.2, 6: 1.4, 7: 1.6, 8: 1.8, 9: 2.0, 10: 2.2}
 
 
 def output_multiplier(level: int) -> float:
@@ -360,6 +412,7 @@ def upgrade_type(building_type: "BuildingType", to_level: int) -> "BuildingType"
         outputs=building_type.outputs,
         size=building_type.size,
         category=building_type.category,
+        research=building_type.research,
     )
 
 
@@ -412,6 +465,16 @@ class Building():
         """Space it takes now (an upgrade in progress already reserves it)."""
         return Building.space_at(self.building_type, self.level + (1 if self.upgrading else 0))
 
+    def materials_value(self, market) -> int:
+        """What its materials (with its upgrades') are worth at market
+        price. Cached until prices or its level change (heritage,
+        maintenance and taxes ask for it all the time)."""
+        key = (market.version, self.level, len(self.building_type.materials))
+        cached = self.__dict__.get("_value")
+        if cached is None or cached[0] != key:
+            cached = self._value = (key, sum(market.price(g) * n for g, n in self.materials_spent()))
+        return cached[1]
+
     def materials_spent(self) -> GoodsList:
         """All the materials that went into it: building it and every
         upgrade it has (what a successful sabotage steals)."""
@@ -442,6 +505,12 @@ class Building():
                 for good, amount in building_type.outputs]
 
     @staticmethod
+    def research_at(building_type: BuildingType, level: int, boost: float = 0.0) -> float:
+        """Technology points per turn of a research building at a level (0
+        for the others). Like outputs: bigger with the level and the boosts."""
+        return round(building_type.research * output_multiplier(level) * (1 + boost), 2)
+
+    @staticmethod
     def inputs_at(building_type: BuildingType, level: int) -> list[tuple[GameGoodType, float]]:
         """Inputs per turn at a level (on average): a bigger building also uses more."""
         return [(good, round(amount * output_multiplier(level), 2))
@@ -459,3 +528,7 @@ class Building():
     def output_on(self, plot) -> GoodsList:
         """What it produces on that plot: level bonus + the plot's features."""
         return Building.output_at(self.building_type, self.level, plot.boost_for(self.building_type))
+
+# Technologies lock buildings and scale the later ones (ERA_SCALE): load
+# them whenever buildings are loaded, so the scale is always applied
+import engine.technology  # noqa: E402,F401

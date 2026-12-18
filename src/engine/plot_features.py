@@ -40,17 +40,25 @@ class PlotFeature:
         self.name = name
         self.chance = chance    # probability (0-1) that a new plot has it
         self.boosts = boosts    # {building: +bonus}, e.g. {CROPS: 0.5} = +50%
+        # The same by BuildingType, for boost_for (asked for all the time)
+        self._by_type = {member.building: bonus for member, bonus in boosts.items()}
+
+    def __reduce__(self):
+        return (feature_named, (self.name,))   # saved by name
 
     def boost_for(self, building_type: BuildingType) -> float:
-        return sum(bonus for member, bonus in self.boosts.items() if member.building is building_type)
+        return self._by_type.get(building_type, 0)
 
     @property
     def value(self) -> int:
         """Extra price it adds to a plot: what it's really worth, i.e. the
         extra profit it gives its best building, for FEATURE_VALUE_TURNS
         turns. Calculated from the bonuses, so it follows the CSVs."""
-        best = max((bonus * _base_profit(member.building) for member, bonus in self.boosts.items()),
-                   default=0)
+        # Later buildings make much more (era scale), but they're locked
+        # at the start: count them as at the start, so a plot isn't priced
+        # for a building nobody can build yet
+        best = max((bonus * _base_profit(member.building) / member.building.era_scale
+                    for member, bonus in self.boosts.items()), default=0)
         return round(best * FEATURE_VALUE_TURNS / 1000) * 1000  # rounded to thousands
 
 
@@ -90,3 +98,11 @@ FEATURES = load_features()
 def random_features(rng: random.Random) -> list[PlotFeature]:
     """Features for a new plot: each one appears with its own chance."""
     return [f for f in FEATURES if rng.random() < f.chance]
+
+
+def feature_named(name: str) -> "PlotFeature":
+    """The PlotFeature with this name (loading saved games)."""
+    for feature in FEATURES:
+        if feature.name == name:
+            return feature
+    raise ValueError(f"Unknown plot feature '{name}' in the saved game")

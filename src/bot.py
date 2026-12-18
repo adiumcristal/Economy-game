@@ -40,6 +40,7 @@ from engine.magnificent import MAGNIFICENT_TYPES, MAX_PROTECTION
 from engine import magnificent
 from engine.plots import plots_manpower
 from engine import finance
+from engine import technology
 
 # A bot without a goal chooses a magnificent building to save for with this
 # chance per turn and level, once its heritage is this many times its cost
@@ -81,6 +82,16 @@ HIRE_SHARE = 0.25
 # What a point of manpower per turn is worth (about what mining pays)
 MANPOWER_VALUE = 2500
 
+# Technologies: what a technology point is worth to a bot (to decide on
+# research buildings), x SCIENTIST_POINT_FACTOR for "scientist" bots (they
+# play for the victory by technology). Each point is worth less the more it
+# already makes: with TECH_POINTS_HALF points per turn, half
+TECH_POINT_VALUE = 35_000
+SCIENTIST_POINT_FACTOR = 2.0
+TECH_POINTS_HALF = 40
+# Part of its spare money a bot may spend funding research in a turn
+FUND_SHARE = 0.05
+
 # A bot doesn't start new buildings while its buildings under construction
 # still need more than this many turns of its manpower
 MAX_BACKLOG_TURNS = 2
@@ -114,7 +125,8 @@ TAKEOVER_KEEP = 50_000
 
 class Bot:
     def __init__(self, draft: TurnDraft, level: int, rng: random.Random, rounds_left: int = 500,
-                 investment_rounds: int = 0, magnificent_target: int = 0, threats: dict | None = None):
+                 investment_rounds: int = 0, magnificent_target: int = 0, threats: dict | None = None,
+                 tech_victory: bool = True):
         self.draft = draft
         self.level = level
         self.rng = rng
@@ -125,6 +137,7 @@ class Bot:
         self.magnificent_target = magnificent_target
         # How close each company is to winning (0-1), see Game.threats
         self.threats = threats or {}
+        self.tech_victory = tech_victory
         # An investor saving for a takeover doesn't build (see play)
         self.saving = False
         # An investment is worth it if it pays itself back well before the
@@ -135,6 +148,24 @@ class Bot:
         self.reserve = 100_000 + 75_000 * (5 - level)
 
     # ---------- Helpers ----------
+
+    @property
+    def normal_types(self) -> list[BuildingType]:
+        """Normal buildings it has unlocked."""
+        return [t for t in NORMAL_TYPES if self.company.can_use(t)]
+
+    @property
+    def point_value(self) -> float:
+        """What a technology point is worth to it (0 with nothing left to research)."""
+        if len(self.draft.original.researched) == len(technology.TECHNOLOGIES):
+            return 0.0
+        cache = self.__dict__
+        if "_point_value" not in cache:
+            factor = SCIENTIST_POINT_FACTOR if self.draft.original.strategy == "scientist" else 1.0
+            points = self.draft.research_points()
+            cache["_point_value"] = (TECH_POINT_VALUE * factor * self.market.market_level
+                                     * TECH_POINTS_HALF / (TECH_POINTS_HALF + points))
+        return cache["_point_value"]
 
     @property
     def company(self) -> Company:
@@ -163,11 +194,21 @@ class Bot:
         minus inputs (a bit more expensive, they may have to be bought).
         By default at the prices it expects in the next rounds (it builds
         for what will pay); future=False uses today's prices."""
+        # Cached for the turn: nothing it depends on changes during it
+        cache = self.__dict__.setdefault("_profit_cache", {})
+        key = (id(plot), building_type, level, future)
+        if key not in cache:
+            cache[key] = (plot, self._profit_per_turn(plot, building_type, level, future))
+        return cache[key][1]
+
+    def _profit_per_turn(self, plot, building_type: BuildingType, level: int, future: bool) -> float:
         price = self.future_price if future else self.market.price
         boost = self.draft.boost(plot, building_type)
         outputs = sum(price(g) * n for g, n in Building.output_at(building_type, level, boost))
         inputs = sum(price(g) * n * 1.2 for g, n in Building.inputs_at(building_type, level))
         upkeep = sum(self.market.price(g) * n for g, n in building_type.materials) * finance.MAINTENANCE_RATE
+        if building_type.research:
+            outputs += Building.research_at(building_type, level, boost) * self.point_value
         return outputs - inputs - upkeep
 
     def needed_goods(self) -> dict[GameGoodType, int]:
@@ -186,6 +227,8 @@ class Bot:
     # ---------- The turn ----------
 
     def play(self) -> None:
+        self.choose_research()
+        self.fund_research()
         self.turn_on_buildings()
         self.sell_surplus()
         self.protect_magnificent()
@@ -208,6 +251,47 @@ class Bot:
         self.invest()
         self.maybe_sabotage()
         self.maybe_prepare_sabotage()
+
+    def choose_research(self) -> None:
+        """Always research something. Scientists (and anyone close to the
+        victory by technology) go along the path to the final technology;
+        the others prefer what unlocks buildings or helps their strategy."""
+        me = self.draft.original
+        if self.draft.research is not None:
+            return
+        options = technology.available(me.researched)
+        if not options:
+            return
+        race = self.tech_victory and (me.strategy == "scientist" or self.threats.get(me, 0) > 0.6)
+        def score(tech) -> float:
+            value = 1.0 + 1.5 * len(tech.buildings) + 0.5 * len(tech.goods)
+            e = tech.effects
+            value += 10 * sum(e.production.values()) + e.tech * 0.5 + e.manpower / 30
+            if me.strategy == "investor":
+                value += 40 * (e.buy + e.sell)
+            if race and tech in technology.VICTORY_PATH:
+                value *= 3
+            if tech.is_final:
+                value = 1e9
+            return value / tech.cost * self.noise()
+        self.draft.set_research(max(options, key=score))
+
+    def fund_research(self) -> None:
+        """With money to spare, pay for extra technology points: a small
+        part of it (a bigger one for scientists)."""
+        if self.spare_money < HIRE_MIN_SPARE or self.draft.research is None:
+            return
+        share = FUND_SHARE * (SCIENTIST_POINT_FACTOR if self.draft.original.strategy == "scientist" else 1)
+        budget = self.spare_money * share
+        low, high = 0, self.draft.fund_limit()
+        while low < high:   # most points within the budget
+            mid = (low + high + 1) // 2
+            if self.draft.fund_cost(mid) <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        if low > 0:
+            self.draft.fund(low)
 
     def turn_on_buildings(self) -> None:
         for plot in self.company.plots:
@@ -279,7 +363,7 @@ class Bot:
             return False
         options = []
         for plot in self.company.plots:
-            for building_type in NORMAL_TYPES:
+            for building_type in self.normal_types:
                 problem = self.draft.build_problem(plot, building_type)
                 if problem and not problem.startswith("Not enough materials"):
                     continue
@@ -305,7 +389,7 @@ class Bot:
         options = []
         for plot in self.company.plots:
             free = self.draft.plot_size(plot) - self.draft.used_space(plot)
-            for building_type in NORMAL_TYPES:
+            for building_type in self.normal_types:
                 if not self.draft.can_build_type(plot, building_type):
                     continue
                 need = building_type.size - free
@@ -349,7 +433,7 @@ class Bot:
         rival, mostly of whoever is winning (more often when someone is about
         to win)."""
         chance = 0.015 * self.level * (3 if self.desperate() else 1)
-        if self.spare_money < 1_000_000 or self.rng.random() > chance:
+        if not self.draft.can_sabotage or self.draft.sabotage_wait or self.spare_money < 1_000_000 or self.rng.random() > chance:
             return
         me = self.draft.original
         rivals = [c for c in self.draft.companies if c is not me and any(p.buildings for p in c.plots)]
@@ -398,7 +482,7 @@ class Bot:
             if price > self.spare_money:
                 continue
             # The best building it could build there, plus its resources
-            best = max((self.profit_per_turn(plot, t) for t in NORMAL_TYPES if t.size <= plot.size),
+            best = max((self.profit_per_turn(plot, t) for t in self.normal_types if t.size <= plot.size),
                        default=0)
             resources = sum(self.market.price(r.resource_type.resource.good) * r.amount for r in plot.resources)
             # Its workers count too: manpower to build and mine (valued at
@@ -417,6 +501,8 @@ class Bot:
         for plot in self.company.plots:
             for resource in plot.resources:
                 rtype = resource.resource_type.resource
+                if not self.company.has_good(rtype.good):
+                    continue
                 if self.draft.resource_left(resource) > 0 and rtype.manpower > 0:
                     value = self.market.price(rtype.good) / rtype.manpower
                     options.append((value, plot, resource))
@@ -619,7 +705,7 @@ class Bot:
             heritage = self.draft.heritage_of(me)
             options = []
             for building_type in MAGNIFICENT_TYPES:
-                if (building_type not in magnificent.APPEARED
+                if (building_type not in magnificent.APPEARED or not self.company.can_use(building_type)
                         or self.draft.magnificent_owner(building_type) is not None):
                     continue
                 room = self._room_for(building_type)
@@ -705,6 +791,8 @@ class Bot:
         it if it's desperate (someone is about to win) or if what it would
         steal is worth it."""
         me = self.draft.original
+        if not self.draft.can_sabotage:
+            return
         desperate = self.desperate()
         if self.rng.random() > (0.15 if desperate else 0.02) * self.level:
             return

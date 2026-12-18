@@ -24,12 +24,13 @@ from engine.actions import CompanyNames
 from engine.plots import Plot, plots_manpower
 from engine.companies import CompanyType
 from engine.buildings import Building, BuildingType, BuildingCategory, BUILDINGS, MAX_LEVEL, GoodsList, ToolsList, REQUIRED
-from engine import magnificent
+from engine import magnificent, technology
 from engine.actions import BuildBuilding, BuyGood, SellGood
 from engine.companies import Company
 from engine.control import TAKEOVER_PREMIUM
 from engine.goods import GameGoodType, GoodType
 from ui.turn_draft import TurnDraft
+from ui.tech_tree import TechTree
 
 class GameAborted(Exception):
     """Raised inside the game thread to stop the game: the app is closing or
@@ -67,9 +68,67 @@ class SelectGameMenu(Screen):
             with Center():
                 with Vertical(id="select_game_buttons"):
                     yield Button("New Game", id="new_game", variant="primary")
+                    yield Button("Load Game", id="load_game")
                     yield Button("Back", id="back")
 
         yield Footer()
+
+class SaveButton(Button):
+    """Load or Delete button of a saved game."""
+
+    def __init__(self, label: str, path, kind: str, **kwargs):
+        super().__init__(label, **kwargs)
+        self.path = path
+        # "load" or "delete" (not "action": Button already uses that name)
+        self.kind = kind
+
+
+class LoadGameMenu(Screen):
+    """Saved games (newest first): load one or delete it."""
+
+    def compose(self):
+        yield Header()
+        with Horizontal(id="history_columns"):
+            with VerticalScroll(classes="plots_column") as column:
+                column.border_title = "Saved games"
+                yield LiveSection(self._saves)
+        with Horizontal(id="plots_bar"):
+            yield Static("Games are saved by themselves at the start of each of your turns (autosave).",
+                         id="bar_status")
+            yield Button("Back", id="back")
+        yield Footer()
+
+    def _saves(self):
+        from engine import save
+        saves = save.list_saves()
+        if not saves:
+            yield Static("No saved games yet.", classes="plots_empty")
+        for path, info in saves:
+            name = "Autosave" if path.stem == save.AUTOSAVE else path.stem
+            with Vertical(classes="plot_card owned"):
+                with Horizontal(classes="plot_header"):
+                    yield Static(name, classes="plot_name")
+                    yield Static(info["date"], classes="plot_price")
+                with Horizontal(classes="plot_footer"):
+                    yield Static(f"Round {info['round']} / {info['max_rounds']}  ·  "
+                                 f"{', '.join(info['players']) or 'no players'}  ·  "
+                                 f"{info['companies']} companies", classes="plot_resources")
+                    yield SaveButton("Load", path, "load", variant="primary", compact=True,
+                                     classes="plot_action build_plot")
+                    yield SaveButton("Delete", path, "delete", variant="error", compact=True,
+                                     classes="plot_action sell_plot")
+
+    async def on_button_pressed(self, event: Button.Pressed):
+        if not isinstance(event.button, SaveButton):
+            return
+        event.stop()
+        from engine import save
+        if event.button.kind == "delete":
+            save.delete(event.button.path)
+            await reload_sections(self)
+        else:
+            cast("MarketConqueror", self.app).load_game(event.button.path)
+
 
 class CreateGameMenu(Screen):
     def compose(self):
@@ -121,6 +180,14 @@ class CreateGameMenu(Screen):
                     yield Static("Magnificent to win", classes="field_label")
                     yield Input(value=str(preset["magnificent_target"]), type="integer", id="magnificent_target",
                                 tooltip="Finished magnificent buildings needed to win. 0 = no victory by magnificent")
+
+                    yield Static("Technology victory", classes="field_label")
+                    yield Checkbox(f"Researching {technology.FINAL_TECH} wins the game", value=True,
+                                   id="tech_victory")
+
+                    yield Static("Technology cost", classes="field_label")
+                    yield Input(value=str(preset["tech_cost_factor"]), type="number", id="tech_cost_factor",
+                                tooltip="What technologies cost: 1 = normal, 0.5 = half (for shorter games)")
 
                     yield Static("Cheaper buildings", classes="field_label")
                     yield Checkbox(f"Buildings cost {round(CHEAP_FACTORS['normal'] * 100)}%, magnificent "
@@ -275,9 +342,21 @@ class GameBackground(Screen):
         yield Footer()
 
 
+def research_summary(draft) -> str:
+    """"Metallurgy 12/120 · +6/turn" or, in red, that nothing is researched."""
+    points = draft.research_points()
+    tech = draft.research
+    if tech is None:
+        if not technology.available(draft.original.researched):
+            return "Everything researched"
+        return f"[$error]Nothing! {points} points lost[/]"
+    progress = draft.tech_progress(tech) + draft.original.research_bank
+    return f"{tech.name} {min(progress, tech.cost)}/{tech.cost}  [$text-muted]+{points}/turn[/]"
+
+
 def loan_step(total: int) -> int:
     """Loans are chosen in steps: about 1/100 of the total, rounded."""
-    return max(10_000, round(total / 100, -4))
+    return int(max(10_000, round(total / 100, -4)))   # whole euros (round(x, -4) gives a float)
 
 
 class TurnScreen(Screen):
@@ -286,6 +365,19 @@ class TurnScreen(Screen):
     def __init__(self, game:Game):
         super().__init__()
         self.game = game
+        # End turn was pressed once without researching anything (warned)
+        self._warned_research = False
+
+    def _wasting_research(self) -> bool:
+        """Nothing is being researched, though something could be."""
+        draft = self.game_app.turn_draft
+        return draft.research is None and bool(technology.available(draft.original.researched))
+
+    def on_mount(self):
+        if self._wasting_research():
+            self.notify(f"You aren't researching anything: this turn's "
+                        f"{self.game_app.turn_draft.research_points()} technology points will be lost. "
+                        f"Choose one in Technologies.", title="Technologies", severity="warning", timeout=8)
 
     @property
     def game_app(self) -> "MarketConqueror":
@@ -333,6 +425,14 @@ class TurnScreen(Screen):
                                               f"{format_money(heritage)}  [$text-muted]{percent}% of {format_money(target)}[/]")
                     else:
                         yield from self._stat("Heritage:", format_money(heritage))
+                    yield from self._stat("Technology:", research_summary(draft))
+                    # Income - spending of the last turn (sales, dividends, upkeep,
+                    # purchases...): how the company is doing at a glance
+                    profit = draft.original.last_profit
+                    if profit is not None:
+                        color = "$success" if profit >= 0 else "$error"
+                        yield from self._stat("Profit in your last turn:",
+                                              f"[{color}]{'+' if profit >= 0 else ''}{format_money(profit)}[/]")
 
                 # Hire workers: extra manpower for this turn only
                 with Vertical(id="hire_box"):
@@ -365,6 +465,20 @@ class TurnScreen(Screen):
                     yield Button("Other companies", id="companies")
                     yield Button("History", id="history")
                     yield Button("Victories", id="victories")
+                    # Red while nothing is being researched (points are lost);
+                    # else it says what's being researched
+                    research = draft.research
+                    if research:
+                        left = max(0, research.cost - draft.tech_progress(research) - draft.original.research_bank)
+                        turns = max(1, -(-left // max(1, draft.research_points())))
+                        label = (f"Researching: {research.name}  ·  {left} points left "
+                                 f"({turns} turn{'s' if turns != 1 else ''})")
+                    else:
+                        label = "Technologies"
+                    yield Button(label,
+                                 id="technologies",
+                                 variant="error" if self._wasting_research() else "default")
+                    yield Button("Save game", id="save_game")
                     yield Button("End turn", id="end_turn", variant="primary")
 
         yield Footer()
@@ -408,8 +522,28 @@ class TurnScreen(Screen):
                 self.app.push_screen(HistoryScreen(self.game))
             case "victories":
                 self.app.push_screen(VictoriesScreen(self.game))
+            case "technologies":
+                self.app.push_screen(TechnologiesScreen(self.game))
+            case "save_game":
+                # The game as it was at the start of this turn (this turn's
+                # actions aren't saved: loading starts the turn again)
+                from engine import save
+                name = f"{self.game_app.turn_draft.original.name} - round {self.game.round}"
+                name = "".join(ch for ch in name if ch.isalnum() or ch in " -_")
+                try:
+                    save.write(self.game, name, self.game.snapshot)
+                    self.notify(f"Saved as \"{name}\" (the start of this turn)", title="Game saved")
+                except OSError as error:
+                    self.notify(str(error), title="Couldn't save", severity="error")
             case "end_turn":
                 event.stop()
+                if self._wasting_research() and not self._warned_research:
+                    self._warned_research = True
+                    self.notify(f"You aren't researching anything: "
+                                f"{self.game_app.turn_draft.research_points()} technology points will be lost. "
+                                f"Press End turn again to end it anyway.",
+                                title="Technologies", severity="warning", timeout=8)
+                    return
                 # Remove the notifications of this turn, so they don't pile
                 # up. The ones of the next turns (e.g. bots' investments)
                 # appear after this, on a clean screen
@@ -505,7 +639,11 @@ class PlotsScreen(Screen):
                 return draft.resource_left(r) if kind == "owned" else r.amount
             with_left = [r for r in plot.resources if left(r) > 0]
             if with_left:
-                resources = "  ·  ".join(f"{r.resource_type.resource.name} ×{left(r)}" for r in with_left)
+                # Goods not unlocked yet can't be mined (technologies)
+                resources = "  ·  ".join(
+                    f"{r.resource_type.resource.name} ×{left(r)}"
+                    + ("" if draft.company.has_good(r.resource_type.resource.good) else " [$text-muted](locked)[/]")
+                    for r in with_left)
             else:
                 resources = "No resources"
 
@@ -543,6 +681,10 @@ class PlotsScreen(Screen):
         tools = format_tools(rtype.tools) if rtype.tools else "no tools"
         yield Static(f"Mine {rtype.name} → {rtype.good.good.name}: {rtype.manpower} manpower/unit ({tools})",
                      classes="building_line mining_title")
+        locked = draft.locked_good_reason(rtype.good)
+        if locked:
+            yield Static(f"[$warning]{locked}[/]", classes="building_line")
+            return
 
         def total(amount):
             cost = draft.mining_cost(resource, amount, use_tools=True)
@@ -830,6 +972,7 @@ CATEGORY_HINTS = {
     BuildingCategory.PRIMARY: "Use no inputs: they get goods from the land.",
     BuildingCategory.SECONDARY: "Use inputs and make capital goods (materials for other buildings).",
     BuildingCategory.TERTIARY: "Use inputs and make consumer goods.",
+    BuildingCategory.RESEARCH: "Use inputs and make technology points (see Technologies).",
     BuildingCategory.MAGNIFICENT: ("Only one of each in the whole game. Extremely expensive: they produce a lot "
                                    "and give you boosts. They can't be upgraded and their plot can't be sold."),
 }
@@ -888,11 +1031,13 @@ class BuildingsScreen(Screen):
         # Only one building of each type per plot: hide the types
         # that are already here (built or pending)
         # Magnificent buildings that aren't in this game aren't shown
-        available = [t for t in BUILDINGS.values() if draft.can_build_type(plot, t)
-                     and (not t.is_magnificent or magnificent.appears_in(t) is not None)]
+        # Buildings not unlocked yet (technologies) aren't shown
+        in_game = [t for t in BUILDINGS.values() if not t.is_magnificent or magnificent.appears_in(t) is not None]
+        locked = [t for t in in_game if not draft.company.can_use(t)]
+        available = [t for t in in_game if draft.can_build_type(plot, t) and draft.company.can_use(t)]
         column.border_title = f"Available to build ({len(available)})"
         if not available:
-            yield Static("Every type of building is already on this plot.", classes="plots_empty")
+            yield Static("Every type of building you know is already on this plot.", classes="plots_empty")
         free = draft.plot_size(plot) - draft.used_space(plot)
         # Grouped by category, magnificent last
         for category in BuildingCategory:
@@ -903,6 +1048,9 @@ class BuildingsScreen(Screen):
             yield Static(CATEGORY_HINTS[category], classes="form_hint")
             for building_type in types:
                 yield from self._show_catalog(building_type, fits=building_type.size <= free)
+        if locked:
+            yield Static(f"{len(locked)} more buildings are unlocked with technologies "
+                         f"(Technologies, in the turn menu).", classes="form_hint category_title")
 
     def _bar(self):
         draft = self.game_app.turn_draft
@@ -951,9 +1099,13 @@ class BuildingsScreen(Screen):
             yield Static(meta, classes="plot_meta")
             yield Static(f"Inputs:   {format_goods(Building.inputs_at(building.building_type, level))}", classes="building_line")
             boost = self.game_app.turn_draft.boost(self.plot, building.building_type)
-            yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level, boost))}"
-                         f"{format_boost(self.plot, building.building_type)}"
-                         f"{'  (autosell)' if autosell else ''}", classes="building_line")
+            if building.building_type.research:
+                yield Static(f"Research: [b $accent]+{Building.research_at(building.building_type, level, boost):g}[/] "
+                             f"technology points per turn", classes="building_line")
+            else:
+                yield Static(f"Outputs:  {format_goods(Building.output_at(building.building_type, level, boost))}"
+                             f"{format_boost(self.plot, building.building_type)}"
+                             f"{'  (autosell)' if autosell else ''}", classes="building_line")
             if is_magnificent:
                 for line in magnificent.EFFECTS[building.building_type].describe():
                     yield Static(f"[b $accent]★ {line}[/]{'' if not building.under_construction else ' (when finished)'}",
@@ -1041,8 +1193,13 @@ class BuildingsScreen(Screen):
             yield Static(f"Materials:  {format_materials(building_type.materials, self.game_app.turn_draft.company)}", classes="building_line")
             yield Static(f"Tools:      {format_tools(building_type.tools)}", classes="building_line")
             yield Static(f"Inputs:     {format_goods(building_type.inputs)}", classes="building_line")
-            yield Static(f"Outputs:    {format_goods(Building.output_at(building_type, 1, self.game_app.turn_draft.boost(self.plot, building_type)))}"
-                         f"{format_boost(self.plot, building_type)}", classes="building_line")
+            boost = self.game_app.turn_draft.boost(self.plot, building_type)
+            if building_type.research:
+                yield Static(f"Research:   [b $accent]+{Building.research_at(building_type, 1, boost):g}[/] "
+                             f"technology points per turn", classes="building_line")
+            else:
+                yield Static(f"Outputs:    {format_goods(Building.output_at(building_type, 1, boost))}"
+                             f"{format_boost(self.plot, building_type)}", classes="building_line")
             with Horizontal(classes="plot_footer"):
                 problem = self.game_app.turn_draft.build_problem(self.plot, building_type)
                 hint = f"[$error]{problem}[/]" if problem else ""
@@ -1399,6 +1556,7 @@ class InventoryScreen(Screen):
             yield LiveSection(lambda: [Static(
                 f"Manpower left:  [b $accent]{self.game_app.turn_draft.manpower_left}[/]", id="bar_status")],
                 classes="bar_section")
+            yield Button("Goods guide", id="goods_guide")
             yield Button("Back", id="back")
         yield Footer()
 
@@ -1436,7 +1594,9 @@ class InventoryScreen(Screen):
                 yield TradeRow(sale.good, "buy_back", 0, maximum=sale.amount, order=sale)
 
         # Every sale separately, with who sells it
-        listings = [l for l in draft.others_listings() if draft.listing_available(l) > 0]
+        # Goods not unlocked yet (technologies) don't appear
+        listings = [l for l in draft.others_listings()
+                    if draft.listing_available(l) > 0 and draft.company.has_good(l.good)]
         if not listings:
             yield Static("Nothing on sale. Goods appear here when a company sells them.", classes="plots_empty")
         for listing in listings:
@@ -1456,7 +1616,10 @@ class InventoryScreen(Screen):
     def _exterior_market(self):
         draft = self.game_app.turn_draft
         market = draft.goods_market
+        locked = [g for g in GameGoodType if not draft.company.has_good(g)]
         for good in GameGoodType:
+            if good in locked:  # not unlocked yet (technologies)
+                continue
             with Vertical(classes="plot_card for_sale"):
                 with Horizontal(classes="plot_header"):
                     yield Static(good.good.name, classes="plot_name")
@@ -1469,6 +1632,8 @@ class InventoryScreen(Screen):
                 # Max: as many as your money can pay
                 yield TradeRow(good, "buy_exterior", market.exterior_buy_price(good),
                                maximum=draft.company.money // market.exterior_buy_price(good))
+        if locked:
+            yield Static(f"{len(locked)} more goods are unlocked with technologies.", classes="plots_empty")
 
     # ---------- Actions ----------
 
@@ -1479,6 +1644,11 @@ class InventoryScreen(Screen):
 
     async def on_trade_row_requested(self, message: TradeRow.Requested):
         await self.trade(message.row)
+
+    def on_button_pressed(self, event: Button.Pressed):
+        if event.button.id == "goods_guide":
+            event.stop()
+            self.app.push_screen(GoodsGuideScreen(self.game))
 
     async def trade(self, row: TradeRow):
         draft = self.game_app.turn_draft
@@ -1492,6 +1662,72 @@ class InventoryScreen(Screen):
             self.notify(error, severity="error")
             return
         await self.reload()
+
+
+class GoodsGuideScreen(Screen):
+    """Every good: its price, which buildings make it and which use it, and
+    the technology that unlocks it (production chains at a glance)."""
+
+    def __init__(self, game: Game):
+        super().__init__()
+        self.game = game
+
+    @property
+    def game_app(self) -> "MarketConqueror":
+        return cast("MarketConqueror", self.app)
+
+    def compose(self):
+        draft = self.game_app.turn_draft
+        market = draft.goods_market
+        company = draft.company
+        yield Header()
+        with Horizontal(id="history_columns"):
+            for good_type, title in ((GoodType.CAPITAL, "Capital goods (materials, inputs, tools)"),
+                                     (GoodType.CONSUMER, "Consumer goods (only to sell)")):
+                with VerticalScroll(classes="plots_column") as column:
+                    column.border_title = title
+                    goods = [g for g in GameGoodType if g.good.good_type is good_type]
+                    # Unlocked first, then by price
+                    goods.sort(key=lambda g: (not company.has_good(g), g.good.base_price))
+                    for good in goods:
+                        yield from self._card(good, company, market)
+        with Horizontal(id="plots_bar"):
+            yield Static("[b $success]Green[/]: you can build it  ·  grey: still locked", id="bar_status")
+            yield Button("Back", id="back")
+        yield Footer()
+
+    @staticmethod
+    def _buildings(buildings, company) -> str:
+        if not buildings:
+            return "—"
+        return ", ".join(f"[$success]{b.name}[/]" if company.can_use(b) else f"[$text-muted]{b.name}[/]"
+                         for b in buildings)
+
+    def _card(self, good, company, market):
+        normal = [b for b in BUILDINGS.values()]
+        makes = [b for b in normal if any(g is good for g, _ in b.outputs)]
+        uses = [b for b in normal if any(g is good for g, _ in b.inputs)]
+        builds = [b for b in normal if any(g is good for g, _ in b.materials)]
+        tools = [b for b in normal if any(g is good for g, _ in b.tools)]
+        unlocked = company.has_good(good)
+        # One Static for all the lines (many small widgets made it slow)
+        lines = []
+        if not unlocked:
+            tech = technology.GOOD_TECH.get(good)
+            lines.append(f"[$warning]Locked: research {tech.name if tech else '?'}[/]")
+        lines.append(f"Made by:     {self._buildings(makes, company)}")
+        from engine.resources import GameResourceTypes
+        mined = [r.resource.name for r in GameResourceTypes if r.resource.good is good]
+        if mined:
+            lines.append(f"Mined from:  {', '.join(mined)} (plot resources)")
+        for label, buildings in (("Used by:", uses), ("To build:", builds), ("Tool for:", tools)):
+            if buildings:
+                lines.append(f"{label:<13}{self._buildings(buildings, company)}")
+        with Vertical(classes=f"plot_card {'owned' if unlocked else 'inactive'}"):
+            with Horizontal(classes="plot_header"):
+                yield Static(good.good.name, classes="plot_name")
+                yield Static(f"{format_money(market.price(good))} / unit", classes="plot_price")
+            yield Static("\n".join(lines), classes="building_line")
 
 
 class ViewCompanyButton(Button):
@@ -1715,6 +1951,10 @@ class CompaniesScreen(Screen):
 
         # Plots (with their buildings)
         yield Static(f"Plots ({len(company.plots)})", classes="detail_title")
+        if not draft.can_sabotage:
+            yield Static(draft.sabotage_locked_reason(), classes="form_hint")
+        elif draft.sabotage_wait:
+            yield Static(draft.sabotage_wait, classes="form_hint")
         for plot in company.plots:
             with Vertical(classes="plot_card owned"):
                 with Horizontal(classes="plot_header"):
@@ -1745,7 +1985,8 @@ class CompaniesScreen(Screen):
                             yield SabotageButton(company, plot, b, cancel=True)
                         else:
                             yield Static(text, classes="plot_resources")
-                            yield SabotageButton(company, plot, b)
+                            if draft.can_sabotage and not draft.sabotage_wait:
+                                yield SabotageButton(company, plot, b)
 
     def _magnificent_row(self, company: Company, plot: Plot, building: Building, text: str):
         draft = self.game_app.turn_draft
@@ -1764,7 +2005,8 @@ class CompaniesScreen(Screen):
                          classes="plot_resources")
         else:
             yield Static(text, classes="plot_resources")
-            yield SabotageButton(company, plot, building, prepare=True)
+            if draft.can_sabotage:
+                yield SabotageButton(company, plot, building, prepare=True)
 
     # ---------- Actions ----------
 
@@ -1865,6 +2107,166 @@ class HistoryScreen(Screen):
         yield Footer()
 
 
+class TechnologiesScreen(Screen):
+    """The technology tree, drawn like a normal tech tree (see
+    ui/tech_tree.py): each technology joined by lines to the ones it
+    unlocks, on its right. Below, the selected one (what it needs and
+    gives) and the button to research it."""
+
+    def __init__(self, game: Game):
+        super().__init__()
+        self.game = game
+        self.selected = None
+
+    @property
+    def game_app(self) -> "MarketConqueror":
+        return cast("MarketConqueror", self.app)
+
+    def compose(self):
+        draft = self.game_app.turn_draft
+        researched = draft.original.researched
+        # Start with what's being researched, else the cheapest available
+        options = technology.available(researched)
+        self.selected = draft.research or min(options, key=lambda t: t.cost, default=technology.FINAL)
+        yield Header()
+        yield LiveSection(lambda: [Static(self._top_line(), id="plots_money")])
+        with Vertical(id="fund_box"):
+            yield LiveSection(self._fund_row)
+        tree = TechTree(self._plain_state, self.selected, id="tech_tree_scroll")
+        tree.border_title = "Technology tree"
+        yield tree
+        with Vertical(id="tech_detail"):
+            yield LiveSection(self._detail)
+        with Horizontal(id="plots_bar"):
+            yield Static("Click a technology or use the arrows (Enter researches it).  "
+                         "[b $success]Green[/]: researched  ·  [b $accent]gold[/]: researching  ·  "
+                         "[b $primary]blue[/]: available  ·  grey: needs others first", id="bar_status")
+            yield Button("Back", id="back")
+        yield Footer()
+
+    def _top_line(self) -> str:
+        draft = self.game_app.turn_draft
+        bank = draft.original.research_bank
+        saved = f"  ·  [b $success]{bank}[/] points saved for the next one" if bank else ""
+        return (f"Technology points:  [b $accent]+{draft.research_points()}[/] per turn  ·  "
+                f"Researching:  {research_summary(draft)}{saved}")
+
+    def _state(self, tech) -> tuple[str, str]:
+        """(CSS class, status text) of a technology for this company."""
+        draft = self.game_app.turn_draft
+        researched = draft.original.researched
+        if tech in researched:
+            return "researched", "[$success]✓ done[/]"
+        progress = draft.tech_progress(tech)
+        if tech is draft.research:
+            progress += draft.original.research_bank
+            return "researching", f"[b $accent]▶ {min(progress, tech.cost)}/{tech.cost}[/]"
+        done = f"{progress}/" if progress else ""
+        if all(r in researched for r in tech.requires):
+            return "available", f"{done}{tech.cost} pts"
+        return "locked", f"[$text-muted]{done}{tech.cost} pts[/]"
+
+    def _fund_row(self):
+        """Pay money for extra points this turn (at most as many as you make)."""
+        draft = self.game_app.turn_draft
+        funded = f"  ·  [b $accent]+{draft.funded}[/] paid for this turn" if draft.funded else ""
+        yield Static(f"Fund research: extra points this turn, each one dearer (at most as many as you make)"
+                     f"{funded}", classes="stat_label")
+        if draft.research is None:
+            yield Static("Choose a technology to research first.", classes="form_hint")
+        elif draft.fund_limit() > 0:
+            yield TradeRow(None, "fund", 0, maximum=draft.fund_limit(),
+                           total_fn=lambda n: draft.fund_cost(n), label="Fund")
+        else:
+            yield Static("You can't pay for more points this turn.", classes="form_hint")
+
+    async def on_trade_row_requested(self, message: "TradeRow.Requested"):
+        error = self.game_app.turn_draft.fund(message.row.amount)
+        if error:
+            self.notify(error, title="Can't fund it", severity="error")
+            return
+        await self.reload()
+
+    def _plain_state(self, tech) -> tuple[str, str]:
+        """(state, status without markup) for the boxes of the tree."""
+        draft = self.game_app.turn_draft
+        if tech in draft.original.researched:
+            return "researched", "✓ done"
+        progress = draft.tech_progress(tech)
+        if tech is draft.research:
+            progress += draft.original.research_bank
+            return "researching", f"▶ {min(progress, tech.cost)}/{tech.cost}"
+        state = "available" if all(r in draft.original.researched for r in tech.requires) else "locked"
+        return state, f"{progress}/{tech.cost} pts" if progress else f"{tech.cost} pts"
+
+    def on_mount(self):
+        # Show the selected technology (the tree may be bigger than the screen)
+        self.call_after_refresh(lambda: self.query_one(TechTree).choose(self.selected))
+
+    def _detail(self):
+        draft = self.game_app.turn_draft
+        tech = self.selected
+        researched = draft.original.researched
+        state, status = self._state(tech)
+        with Vertical(classes=f"plot_card tech_card {state}", id="tech_detail_card"):
+            with Horizontal(classes="plot_header"):
+                yield Static(f"{tech.name}  [$text-muted]{tech.era.label}[/]", classes="plot_name")
+                yield Static(status, classes="plot_price")
+            needs = "  ·  ".join(f"{r.name} {'[$success]✓[/]' if r in researched else '[$error]✗[/]'}"
+                                 for r in tech.requires) or "nothing"
+            yield Static(f"Needs:     {needs}", classes="building_line")
+            leads = [t.name for t in technology.TECHNOLOGIES if tech in t.requires]
+            yield Static(f"Leads to:  {', '.join(leads) or '—'}", classes="building_line")
+            # Label and lines apart: leading spaces would be lost
+            with Horizontal(classes="tech_gives"):
+                yield Static("Gives:", classes="tech_gives_label")
+                yield Static("\n".join(tech.describe() or ["Nothing else"]), classes="building_line")
+            with Horizontal(classes="plot_footer"):
+                points = draft.research_points()
+                left = tech.cost - draft.tech_progress(tech) - (draft.original.research_bank if tech is draft.research else 0)
+                if tech in researched:
+                    hint = "[$success]Already researched.[/]"
+                else:
+                    turns = max(1, -(-max(0, left) // max(1, points)))
+                    hint = f"About [b]{turns}[/] turns at {points} points per turn"
+                    problem = draft.research_problem(tech)
+                    if problem:
+                        hint = f"[$error]{problem}[/]  ·  {hint}"
+                yield Static(hint, classes="plot_resources")
+                # A full-size button (not compact): it's the main action here
+                if tech is draft.research:
+                    yield Button("Researching", id="tech_research", disabled=True)
+                else:
+                    yield Button("Research", id="tech_research", variant="primary",
+                                 disabled=tech in researched or draft.research_problem(tech) is not None)
+
+    async def reload(self):
+        await reload_sections(self)
+        self.query_one(TechTree).redraw()
+
+    async def on_tech_tree_chosen(self, message: TechTree.Chosen):
+        self.selected = message.tech
+        await self.reload()
+
+    async def on_tech_tree_research_requested(self, message: TechTree.ResearchRequested):
+        await self._research()
+
+    async def on_button_pressed(self, event: Button.Pressed):
+        if event.button.id != "tech_research":
+            return
+        event.stop()
+        await self._research()
+
+    async def _research(self):
+        if self.selected in self.game_app.turn_draft.original.researched:
+            return
+        error = self.game_app.turn_draft.set_research(self.selected)
+        if error:
+            self.notify(error, title="Can't research it", severity="error")
+            return
+        await self.reload()
+
+
 class VictoriesScreen(Screen):
     """Who is winning each victory: one column per victory, with the
     ranking of the companies (as they were at the start of this turn)."""
@@ -1945,6 +2347,7 @@ class VictoryScreen(Screen[None]):
                     "wealth": "the first to reach the heritage needed to win",
                     "investment": "kept enough of every company for the rounds needed",
                     "magnificent": "the first to own the magnificent buildings needed",
+                    "technology": "the first to research the final technology",
                 }.get(task.victory, task.victory)
                 yield Static(f"Victory by {task.victory}: {how}.", classes="form_hint")
                 for position, (company, parts) in enumerate(task.ranking, start=1):
@@ -2024,6 +2427,9 @@ class MarketConqueror(App):
             case "create_game":
                 self._save_game_settings()
 
+            case "load_game":
+                self.push_screen(LoadGameMenu())
+
             case "back":
                 self.pop_screen()
 
@@ -2069,6 +2475,10 @@ class MarketConqueror(App):
         investment_rounds = max(1, optional("#investment_rounds"))
         debug_player_money = optional("#debug_player_money")
         magnificent_target = optional("#magnificent_target")
+        try:
+            tech_cost_factor = max(0.01, float(screen.query_one("#tech_cost_factor", Input).value or 1))
+        except ValueError:
+            tech_cost_factor = 1.0
 
         numbers: dict[str, int] = {}
         for name, field in inputs.items():
@@ -2090,6 +2500,8 @@ class MarketConqueror(App):
             investment_rounds=investment_rounds,
             magnificent_target=magnificent_target,
             cheaper_buildings=screen.query_one("#cheaper_buildings", Checkbox).value,
+            tech_victory=screen.query_one("#tech_victory", Checkbox).value,
+            tech_cost_factor=tech_cost_factor,
             magnificent_enabled=[str(c.label) for c in screen.query(".magnificent_choice").results(Checkbox) if c.value],
             debug_control_bots=screen.query_one("#debug_control_bots", Checkbox).value,
             debug_show_inventories=screen.query_one("#debug_show_inventories", Checkbox).value,
@@ -2113,6 +2525,26 @@ class MarketConqueror(App):
                     self.call_from_thread(self._remove_game_background)
                 except RuntimeError:
                     pass  # the app stopped in the meantime
+
+    def load_game(self, path):
+        """Load a saved game and go on playing it."""
+        from engine import save
+        try:
+            game = save.load(path)
+        except Exception as error:   # old or broken file
+            self.notify(f"{error}", title="Can't load it", severity="error")
+            return
+        self.game = game
+        self._resume_game(game)
+
+    @work(thread=True, exclusive=True)
+    def _resume_game(self, game: Game):
+        """Like _run_game, for a loaded game."""
+        self.call_from_thread(self.push_screen, GameBackground())
+        try:
+            game.resume(self)
+        except GameAborted:
+            pass
 
     def _remove_game_background(self):
         if isinstance(self.screen, GameBackground):

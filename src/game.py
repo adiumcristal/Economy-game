@@ -12,11 +12,11 @@ from engine.companies import *
 from engine.resources import GameResourceTypes, Resource
 from engine.buildings import Building, GameBuildingTypes, round_half_up, upgrade_type, apply_cost_factors, set_scale
 from engine.market import Market
-from engine.sabotage import SABOTAGE_CHANCE, sabotage_loot
+from engine.sabotage import SABOTAGE_CHANCE, SABOTAGE_COOLDOWN, sabotage_loot
 from bot import Bot, set_bot_advantages
 from engine.control import Control
 from engine.plots import price_for_owner
-from engine import magnificent, finance
+from engine import magnificent, finance, technology
 from engine.magnificent import Threat
 from ui.turn_draft import TurnDraft
 
@@ -45,7 +45,7 @@ class GameConfig:
     # (0 = off). Default: about what the best level 3 bot usually
     # has after 500 rounds (about 77 000 M in simulations), so it's a victory
     # for whoever plays better than that and gets there first
-    wealth_target: int = 90_000_000_000
+    wealth_target: int = 170_000_000_000
     # Victory by investment: own at least this percent of every other company
     # (counting the shares of the companies you control, see
     # engine/control.py) for investment_rounds rounds in a row. 0 = off
@@ -59,6 +59,12 @@ class GameConfig:
     # Cheaper buildings (short games): every building costs less, magnificent
     # ones much less (see CHEAP_FACTORS)
     cheaper_buildings: bool = False
+    # Victory by technology: the first company to research the final
+    # technology wins (see engine/technology.py)
+    tech_victory: bool = True
+    # What technologies cost, as a part of technologies.csv (shorter games
+    # have a cheaper tree)
+    tech_cost_factor: float = 1.0
 
 
 # Game length presets (create game screen): the rounds and the victory
@@ -68,17 +74,22 @@ class GameConfig:
 # 750 or 1000 rounds), add a line and tune it with that tool.
 # Measured with 7 level 3 bots, 20 games each (tools/simulate.py), how the
 # games end (± 10 points):
-#   100 rounds (cheaper buildings): magnificent 35%, investment 25%, heritage 20%, wealth 20%
-#   250 rounds: wealth ~30%, investment 30%, magnificent 25%, heritage 10%
-#   500 rounds: magnificent 45%, investment 35%, heritage 10%, wealth 10%
+#   100 rounds (cheaper buildings): wealth 40%, investment 35%, technology 12%, magnificent 8%
+#   250 rounds: technology 30%, heritage 20%, investment 20%, wealth 20%, magnificent 6%
+#   500 rounds: investment ~35%, technology ~30% (tech_cost_factor 0.65 gave 37%,
+#               0.8 gave 4%), wealth 20%, magnificent and heritage the rest
+# (measured with the technology tree, era-scaled buildings, levels up to 10
+# and research funding, 24-32 games each). The tree grows much faster at
+# the end (research buildings, funding), so its cost factor isn't
+# proportional to the rounds.
 # The wealth target is about what the usual leader has at the end.
 PRESETS: dict[int, dict[str, int]] = {
-    100: {"wealth_target": 450_000_000, "investment_rounds": 20, "magnificent_target": 3,
-          "cheaper_buildings": True},
-    250: {"wealth_target": 16_000_000_000, "investment_rounds": 75, "magnificent_target": 4,
-          "cheaper_buildings": False},
-    500: {"wealth_target": 90_000_000_000, "investment_rounds": 150, "magnificent_target": 4,
-          "cheaper_buildings": False},
+    100: {"wealth_target": 1_200_000_000, "investment_rounds": 20, "magnificent_target": 3,
+          "cheaper_buildings": True, "tech_cost_factor": 0.05},
+    250: {"wealth_target": 28_000_000_000, "investment_rounds": 75, "magnificent_target": 4,
+          "cheaper_buildings": False, "tech_cost_factor": 0.28},
+    500: {"wealth_target": 170_000_000_000, "investment_rounds": 150, "magnificent_target": 4,
+          "cheaper_buildings": False, "tech_cost_factor": 0.72},
 }
 DEFAULT_PRESET = 500
 
@@ -224,6 +235,7 @@ class Game:
             apply_cost_factors(CHEAP_FACTORS["normal"], CHEAP_FACTORS["magnificent"])
         else:
             apply_cost_factors()
+        technology.set_cost_factor(game_config.tech_cost_factor)
 
         company_names = game_ui.do_task(AskCompanyNames(player_amount))
 
@@ -250,8 +262,11 @@ class Game:
             bot = Company(name=f"{new_company_name} {new_company_suffix}", type=CompanyType.BOT, money=self.game_config.starting_money, plots=[starting_plot])
             set_bot_advantages(bot, self.game_config.bot_dificulty)
             # Some bots try to win by investment (see bot.py)
-            if self.rng.random() < self.INVESTOR_CHANCE:
+            roll = self.rng.random()
+            if roll < self.INVESTOR_CHANCE:
                 bot.strategy = "investor"
+            elif self.game_config.tech_victory and roll < self.INVESTOR_CHANCE + self.SCIENTIST_CHANCE:
+                bot.strategy = "scientist"
             self.companies.append(bot)
 
         random.shuffle(self.companies)
@@ -280,6 +295,20 @@ class Game:
         # Heritage everyone starts with: 0% of the way to the wealth target
         self.starting_heritage = min(self.heritage(c)["total"] for c in self.companies)
 
+        self.run()
+
+    def __getstate__(self):
+        # Not saved: the UI, the turn snapshot and caches
+        skip = ("game_ui", "snapshot", "_threats_cache", "_threats_round")
+        return {k: v for k, v in self.__dict__.items() if k not in skip}
+
+    def resume(self, game_ui) -> None:
+        """Go on with a loaded game (see engine/save.py)."""
+        self.game_ui = game_ui
+        self.run()
+
+    def run(self) -> None:
+        """Play turns until the game is over."""
         # The game ends when the last round is over, or when someone wins
         # earlier (e.g. by wealth, checked after every turn): see _end_game
         while self.playing:
@@ -328,6 +357,8 @@ class Game:
 
     # Chance of each bot to play for the victory by investment (see bot.py)
     INVESTOR_CHANCE = 0.3
+    # ... and to play for the victory by technology
+    SCIENTIST_CHANCE = 0.25
 
     # Every company (players and bots) starts with the same plot: size 20,
     # 5 wild cows to mine, and no features (nobody starts with luck)
@@ -390,7 +421,26 @@ class Game:
             standings.append(self._investment_standing(percent))
         if self.game_config.magnificent_target:
             standings.append(self._magnificent_standing(self.game_config.magnificent_target))
+        if self.game_config.tech_victory:
+            standings.append(self._tech_standing())
         return standings
+
+    def _tech_standing(self) -> VictoryStanding:
+        """Who is closest to the final technology (points spent on its path)."""
+        progress = {c: round(100 * technology.victory_progress(c.researched, c.research_progress))
+                    for c in self.companies}
+        ranking = sorted(self.companies, key=lambda c: (progress[c], len(c.researched)), reverse=True)
+        details = {}
+        for c in self.companies:
+            now = f"researching {c.research.name}" if c.research else "[$error]researching nothing[/]"
+            details[c] = now
+        path = technology.VICTORY_PATH
+        return VictoryStanding(
+            "Technology", f"The first company to research {technology.FINAL_TECH} wins at once "
+                          f"(with the {len(path) - 1} technologies it needs first). "
+                          f"The % counts the points spent on them.",
+            [(c, len(c.researched & path)) for c in ranking], target=len(path),
+            details=details, progress=progress, unit="technologies")
 
     def _magnificent_standing(self, target: int) -> VictoryStanding:
         """Who has more magnificent buildings (and which ones)."""
@@ -495,6 +545,8 @@ class Game:
                               else min(1.0, control.lowest_stake(c) / cfg.investment_percent))
             if cfg.magnificent_target:
                 scores.append(min(1.0, len(self.magnificent_of(c)) / cfg.magnificent_target))
+            if cfg.tech_victory:
+                scores.append(technology.victory_progress(c.researched, c.research_progress))
             result[c] = max(scores)
         return result
 
@@ -566,7 +618,14 @@ class Game:
 
     def _game_loop(self):
         company = self.companies[self.turn]
+        # A player's turn: save the game as it is now, before anything of
+        # the turn happens (a loaded game starts again from here)
+        if company.type == CompanyType.PLAYER:
+            from engine import save
+            self.snapshot = save.dumps(self)
+            save.autosave(self)
         magnificent.GENERATION += 1  # cached magnificent effects are old now
+        company.sabotage_cooldown = max(0, company.sabotage_cooldown - 1)
 
         # Start of the turn: exterior prices change (not on the very first
         # turn, so the game starts at the base prices) and whatever this
@@ -575,6 +634,9 @@ class Game:
             self.market.update_prices()
         self.market.sell_unsold_to_exterior(company)
         self._continue_construction(company)
+        # Buildings finished just now: cached effects and counts are old
+        # (they were computed when selling, a moment ago)
+        magnificent.GENERATION += 1
 
         # Buildings that exist before this turn's actions: only these produce
         # at the end of the turn (new ones start producing next turn)
@@ -587,7 +649,9 @@ class Game:
         else:
             actions = self.game_ui.do_task(ShowTurn())
         self._apply_actions(company, actions or [])
-        self._produce(company, producing)
+        magnificent.GENERATION += 1  # buildings may have changed (cached counts are old)
+        points = self._produce(company, producing)
+        self._research(company, points)
         self._pay_dividends(company)
         self._finance(company)
         self._finish_magnificent(company)
@@ -595,6 +659,56 @@ class Game:
         self._check_wealth_victory()
         self._check_investment_victory()
         self._check_magnificent_victory()
+        self._check_tech_victory()
+
+    # ---------- Technologies (see engine/technology.py) ----------
+
+    def research_points(self, company: Company, from_buildings: float) -> int:
+        """Points of this turn: the base, TECH effects, research buildings
+        and the ones paid for (FundResearch)."""
+        return int(technology.BASE_POINTS + company.effects.tech + from_buildings + company.funded_points)
+
+    def _research(self, company: Company, from_buildings: float):
+        """End of the turn: the technology points go to the technology being
+        researched. Without one they're lost (only the points left over from
+        a finished technology are kept)."""
+        tech = company.research
+        if tech is None or tech in company.researched:
+            company.research = None
+            company.funded_points = 0
+            return
+        points = self.research_points(company, from_buildings) + company.research_bank
+        company.research_bank = 0
+        company.funded_points = 0
+        progress = company.research_progress.get(tech, 0) + points
+        if progress < tech.cost:
+            company.research_progress[tech] = progress
+            return
+        company.research_progress.pop(tech, None)
+        company.research_bank = progress - tech.cost
+        company.researched.add(tech)
+        company.research = None
+        magnificent.GENERATION += 1
+        # History: only the first company to research each one (and the
+        # players' own), else it would fill up with them
+        first = not any(tech in c.researched for c in self.companies if c is not company)
+        if first or company.type == CompanyType.PLAYER:
+            self.history.append(HistoryEvent(self.round, f"{company.name} researched {tech.name}"
+                                                         + (" (the first one)" if first else "")))
+        if company.type == CompanyType.PLAYER:
+            new = [b.name for b in tech.buildings] + [g.good.name for g in tech.goods]
+            unlocks = f" New: {', '.join(new)}." if new else ""
+            self.game_ui.do_task(ShowMessage("Technology", f"You researched {tech.name}.{unlocks} "
+                                                           f"Choose the next one!"))
+        elif first and tech.era is technology.Era.DIGITAL:
+            self.game_ui.do_task(ShowMessage("Technology", f"{company.name} researched {tech.name}"))
+
+    def _check_tech_victory(self):
+        if not self.game_config.tech_victory or not self.playing:
+            return
+        winners = [c for c in self.companies if technology.FINAL in c.researched]
+        if winners:
+            self._end_game("technology", winners[0])
 
     # Part of the profit investors get (defined in engine/companies.py)
     DIVIDEND_RATE = DIVIDEND_RATE
@@ -604,7 +718,7 @@ class Game:
         draft = TurnDraft(company, self.available_plots, self.market, self.companies)
         investment_rounds = self.game_config.investment_rounds if self.game_config.investment_percent else 0
         Bot(draft, self.game_config.bot_dificulty, self.rng, self.rounds_left, investment_rounds,
-            self.game_config.magnificent_target, self._round_threats()).play()
+            self.game_config.magnificent_target, self._round_threats(), self.game_config.tech_victory).play()
         # Only important investments are shown to the players (all of them
         # are in the History screen anyway)
         for action in draft.actions:
@@ -628,6 +742,7 @@ class Game:
         Profit = money earned (sales, dividends received...) minus money spent
         buying goods and plots, since the last payment, never below 0. So
         producing and selling never makes the company lose money."""
+        company.last_profit = company.income - company.spending   # shown in the turn menu
         profit = max(0, company.income - company.spending)
         company.income = 0
         company.spending = 0
@@ -702,8 +817,7 @@ class Game:
             if not plots:
                 break
             plot = min(plots, key=lambda p: p.price)
-            value = plot.price + sum(sum(self.market.price(g) * n for g, n in b.materials_spent())
-                                     for b in plot.buildings)
+            value = plot.price + sum(b.materials_value(self.market) for b in plot.buildings)
             company.debt -= round(value * finance.SEIZE_VALUE)
             plot.buildings.clear()
             company.plots.remove(plot)
@@ -831,7 +945,9 @@ class Game:
         its outputs (both bigger with each level).
         Missing inputs are bought (interior first, it's cheaper, then
         exterior) if there's money; if not, the building doesn't produce.
-        With autosell, the outputs go to the interior market."""
+        With autosell, the outputs go to the interior market.
+        Returns the technology points its research buildings made."""
+        points = 0
         for plot, building in buildings:
             # Skip buildings on plots the company sold this turn, still
             # under construction, or turned off
@@ -858,6 +974,9 @@ class Game:
                     del company.inventory[good]
             # With the plot's bonus (features) and the company's (bots)
             boost = plot.boost_for(building.building_type) + company.production_boost(building.building_type)
+            if building.building_type.research:
+                rate = Building.research_at(building.building_type, building.level, boost)
+                points += Building.take_whole(rate, building.output_carry, "research")
             for good, rate in Building.output_at(building.building_type, building.level, boost):
                 amount = Building.take_whole(rate, building.output_carry, good)
                 if amount <= 0:
@@ -866,6 +985,7 @@ class Game:
                     self.market.list_for_sale(company, good, amount)
                 else:
                     company.inventory[good] = company.amount_of(good) + amount
+        return points
 
     def _get_inputs(self, company: Company, inputs) -> bool:
         """Make sure the company has these inputs, buying what's missing.
@@ -977,6 +1097,19 @@ class Game:
                         "Sabotage", f"{company.name} is preparing a sabotage of your {name}: "
                                     f"it happens in round {finish}. Buy protection!"))
 
+            elif isinstance(action, SetResearch):
+                company.research = action.technology
+                if action.technology is technology.FINAL and self.game_config.tech_victory:
+                    # The last step to the victory by technology: everyone is told
+                    text = f"{company.name} started researching {technology.FINAL.name}: it wins when it's done"
+                    self.history.append(HistoryEvent(self.round, text))
+                    self.game_ui.do_task(ShowMessage("Technology", text))
+
+            elif isinstance(action, FundResearch):
+                company.money -= action.cost
+                company.spending += action.cost
+                company.funded_points += action.points
+
             elif isinstance(action, TakeLoan):
                 company.money += action.amount
                 company.debt += action.amount
@@ -996,6 +1129,7 @@ class Game:
                 action.building.protection += 1
 
             elif isinstance(action, Sabotage):
+                company.sabotage_cooldown = SABOTAGE_COOLDOWN
                 company.money -= action.cost
                 company.spending += action.cost
                 self._resolve_sabotage(company, action)

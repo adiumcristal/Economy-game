@@ -26,6 +26,7 @@ import os
 import statistics
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
@@ -50,6 +51,14 @@ COMPANY_FIELDS = [
     ("dividends_paid", "Dividends paid this round (€)"),
     ("debt", "Debt with the bank (€)"),
     ("hired", "Workers hired this round"),
+    ("technologies", "Technologies researched"),
+    ("tech_progress", "% of the way to the technology victory"),
+    ("era", "Era reached (0 none, 1 Ancient ... 5 Digital)"),
+    ("tech_points", "Technology points this round"),
+    ("tech_wasted", "Technology points lost this round (nothing researched)"),
+    ("research_buildings", "Research buildings (finished)"),
+    ("buildings_unlocked", "Building types unlocked"),
+    ("goods_unlocked", "Goods unlocked"),
 ]
 
 # Whole game, every round
@@ -71,10 +80,12 @@ GLOBAL_FIELDS = [
     ("market_price_index", "Market prices, % of base price (average)"),
     ("gini_heritage", "Inequality of heritage (Gini, 0-1)"),
     ("richest_share", "Richest company's share of all heritage (%)"),
+    ("techs_known", "Technologies researched by someone (of all)"),
+    ("best_tech_progress", "Best % of the way to the technology victory"),
 ]
 
 # Rounds when each early victory would have happened (one row each at the end)
-VICTORIES = ["wealth", "investment", "magnificent"]
+VICTORIES = ["wealth", "investment", "magnificent", "technology"]
 
 
 def gini(values: list[float]) -> float:
@@ -91,6 +102,8 @@ def play_one(args: tuple) -> dict:
     import random
     random.seed(seed)
     from game import Game, GameConfig, preset_config, PRESETS
+    from engine import technology
+    eras = list(technology.Era)
     from engine.actions import (CompanyNames, InvestIn, BuyBackShares, Sabotage,
                                 PrepareSabotage, ProtectBuilding, HireWorkers)
     from engine.goods import GameGoodType
@@ -102,6 +115,8 @@ def play_one(args: tuple) -> dict:
     n_companies = bots
     rows: list[dict] = []
     would_win: dict[str, int] = {}
+    would_win_strategy: dict[str, str] = {}
+    tech_first: dict[str, int] = {}     # technology -> first round someone had it
     counters = dict(investments=0, invested_total=0, buybacks=0, sabotages=0, prepared_sabotages=0,
                     protection_levels=0)
     per_company: dict = {}   # company -> {"invested_money", "income", "spending", "dividends_paid"}
@@ -119,7 +134,11 @@ def play_one(args: tuple) -> dict:
         if victory == "heritage":
             end_game(self, victory, winner)
         else:
-            would_win.setdefault(victory, self.round)
+            if victory not in would_win:
+                would_win[victory] = self.round
+                # Who would have won (the richest for wealth) and how it played
+                who = winner or max(self.companies, key=lambda c: self.heritage(c)["total"])
+                would_win_strategy[victory] = who.strategy or "normal"
     Game._end_game = end_game_hook
 
     apply_actions = Game._apply_actions
@@ -156,6 +175,19 @@ def play_one(args: tuple) -> dict:
         stats["dividends_paid"] += max(0, before - company.money)
     Game._pay_dividends = pay_hook
 
+    research = Game._research
+
+    def research_hook(self, company, from_buildings):
+        stats = per_company.setdefault(company, dict(invested_money=0, income=0, spending=0, dividends_paid=0))
+        points = self.research_points(company, from_buildings)
+        stats["tech_points"] = stats.get("tech_points", 0) + points
+        if company.research is None or company.research in company.researched:
+            stats["tech_wasted"] = stats.get("tech_wasted", 0) + points
+        research(self, company, from_buildings)
+        for tech in company.researched:
+            tech_first.setdefault(tech.name, self.round)
+    Game._research = research_hook
+
     check = Game._check_magnificent_victory
 
     def end_of_turn(self):
@@ -188,8 +220,18 @@ def play_one(args: tuple) -> dict:
                 "dividends_paid": stats["dividends_paid"],
                 "debt": c.debt,
                 "hired": stats.get("hired", 0),
+                "technologies": len(c.researched),
+                "tech_progress": round(100 * technology.victory_progress(c.researched, c.research_progress)),
+                "era": max((eras.index(t.era) + 1 for t in c.researched), default=0),
+                "tech_points": stats.get("tech_points", 0),
+                "tech_wasted": stats.get("tech_wasted", 0),
+                "research_buildings": sum(bool(b.building_type.research) and not b.under_construction
+                                          for b in buildings),
+                "buildings_unlocked": len(c.unlocked[1]),
+                "goods_unlocked": len(c.unlocked[0]),
             })
             stats["income"] = stats["spending"] = stats["dividends_paid"] = stats["hired"] = 0
+            stats["tech_points"] = stats["tech_wasted"] = 0
         total = sum(h["total"] for h in heritages.values()) or 1
         all_buildings = [b for c in self.companies for p in c.plots for b in p.buildings]
         prices = [self.market.price(g) / g.good.base_price for g in GameGoodType]
@@ -214,11 +256,16 @@ def play_one(args: tuple) -> dict:
             "market_price_index": 100 * sum(prices) / len(prices),
             "gini_heritage": gini([h["total"] for h in heritages.values()]),
             "richest_share": 100 * max(h["total"] for h in heritages.values()) / total,
+            "techs_known": len(tech_first),
+            "best_tech_progress": max(c["tech_progress"] for c in companies),
         })
     Game._check_magnificent_victory = end_of_turn
 
     game.start_game(UI(), player_amount=0, bot_amount=n_companies, game_config=config)
-    return {"rows": rows, "would_win": would_win}
+    return {"rows": rows, "would_win": would_win, "would_win_strategy": would_win_strategy,
+            "tech_first": tech_first,
+            "tech_owners": {t.name: sum(t in c.researched for c in game.companies) for t in technology.TECHNOLOGIES},
+            "strategies": [c.strategy or "normal" for c in game.companies]}
 
 
 def fmt(value: float, decimal: str) -> str:
@@ -273,12 +320,38 @@ def main():
     # When the early victories would have happened
     lines.append("")
     lines.append(args.sep.join(["Early victories (they didn't end these games)", "Games where it would happen",
-                                "Median round", "First round"]))
+                                "Median round", "First round", "Winner: normal", "Winner: investor",
+                                "Winner: scientist"]))
     for victory in VICTORIES:
         rounds = [g["would_win"][victory] for g in games if victory in g["would_win"]]
+        who = Counter(g["would_win_strategy"][victory] for g in games if victory in g["would_win"])
         lines.append(args.sep.join([victory, str(len(rounds)),
                                     fmt(float(statistics.median(rounds)), args.decimal) if rounds else "",
-                                    str(min(rounds)) if rounds else ""]))
+                                    str(min(rounds)) if rounds else "",
+                                    str(who["normal"]), str(who["investor"]), str(who["scientist"])]))
+    strategies = Counter(s for g in games for s in g["strategies"])
+    lines.append(args.sep.join(["Bots by strategy (all games)", f"normal {strategies['normal']}",
+                                f"investor {strategies['investor']}", f"scientist {strategies['scientist']}"]))
+
+    # Technologies: when the first company got each one, and how many have it at the end
+    from engine import technology
+    lines.append("")
+    lines.append(args.sep.join(["Technology", "Era", "Cost", "Games where someone researched it",
+                                "Median first round", "First round", "Companies with it at the end (average)"]))
+    for tech in technology.TECHNOLOGIES:
+        firsts = [g["tech_first"][tech.name] for g in games if tech.name in g["tech_first"]]
+        owners = statistics.mean(g["tech_owners"][tech.name] for g in games)
+        lines.append(args.sep.join([tech.name, tech.era.label, str(tech.cost), str(len(firsts)),
+                                    fmt(float(statistics.median(firsts)), args.decimal) if firsts else "",
+                                    str(min(firsts)) if firsts else "", fmt(float(owners), args.decimal)]))
+    lines.append("")
+    lines.append(args.sep.join(["Era", "Games where someone reached it", "Median first round"]))
+    for era in technology.Era:
+        names = [t.name for t in technology.TECHNOLOGIES if t.era is era]
+        firsts = [min(g["tech_first"][n] for n in names if n in g["tech_first"]) for g in games
+                  if any(n in g["tech_first"] for n in names)]
+        lines.append(args.sep.join([era.label, str(len(firsts)),
+                                    fmt(float(statistics.median(firsts)), args.decimal) if firsts else ""]))
     lines.append(args.sep.join(["Games", str(len(games)), "Bots per game", str(args.bots),
                                 "Bot level", str(args.level)]))
 

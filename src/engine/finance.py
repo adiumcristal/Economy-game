@@ -42,7 +42,9 @@ _counts: dict = {}  # {id(company): (key, company, {building type: finished ones
 def scale_bonus(company, building_type) -> float:
     """Production bonus for having several buildings of this type."""
     from engine import magnificent
-    key = (magnificent.GENERATION, sum(len(p.buildings) for p in company.plots))
+    # Game increases GENERATION whenever buildings may have changed (every
+    # turn and after applying a turn's actions)
+    key = (magnificent.GENERATION, len(company.plots))
     cached = _counts.get(id(company))
     if cached is None or cached[0] != key or cached[1] is not company:
         counts: dict = {}
@@ -58,5 +60,4 @@ def scale_bonus(company, building_type) -> float:
 
 def maintenance(market, building) -> int:
     """What a building costs to keep each round."""
-    value = sum(market.price(g) * n for g, n in building.materials_spent())
-    return round(value * MAINTENANCE_RATE)
+    return round(building.materials_value(market) * MAINTENANCE_RATE)

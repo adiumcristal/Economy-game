@@ -176,3 +176,19 @@ class RepayLoan(Action):
 
     def __init__(self, amount: int):
         self.amount = amount
+
+
+class SetResearch(Action):
+    """Choose the technology to research (see engine/technology.py). The
+    turn's technology points go to it at the end of the turn."""
+
+    def __init__(self, technology):
+        self.technology = technology
+
+
+class FundResearch(Action):
+    """Pay for extra technology points this turn (see TurnDraft.fund_cost)."""
+
+    def __init__(self, points: int, cost: int):
+        self.points = points
+        self.cost = cost

@@ -61,7 +61,7 @@ def play_one(args: tuple) -> dict:
 
     game = Game()
     result: dict = {"best_controls": 0, "best_lowest": 0, "qualified_round": None,
-                    "magnificent_rounds": {}}  # {k: first round someone had k magnificent}
+                    "magnificent_rounds": {}, "era_rounds": {}}  # {era: first round someone researched in it}  # {k: first round someone had k magnificent}
 
     class UI:
         def do_task(self, task):
@@ -83,6 +83,9 @@ def play_one(args: tuple) -> dict:
             for c in self.companies:
                 result["best_controls"] = max(result["best_controls"], len(control.controlled[c]))
                 result["best_lowest"] = max(result["best_lowest"], control.lowest_stake(c))
+            for c in self.companies:
+                for tech in c.researched:
+                    result["era_rounds"].setdefault(tech.era.name, self.round)
             most = max(len(self.magnificent_of(c)) for c in self.companies)
             for k in range(1, most + 1):
                 result["magnificent_rounds"].setdefault(k, self.round)
@@ -92,6 +95,7 @@ def play_one(args: tuple) -> dict:
 
     game.start_game(UI(), player_amount=0, bot_amount=bots, game_config=config)
     result["investors"] = sum(c.strategy == "investor" for c in game.companies)
+    result["techs"] = sorted(len(c.researched) for c in game.companies)
     result["max_rounds"] = config.max_rounds
     return result
 
@@ -138,6 +142,12 @@ def main():
         print("  one company had k magnificent buildings: " + "  ".join(
             f"{k}: {reached[k]} games (round {statistics.median(r['magnificent_rounds'][k] for r in results if k in r['magnificent_rounds']):.0f})"
             for k in sorted(reached)))
+    eras = ["ANCIENT", "MEDIEVAL", "MODERN", "CONTEMPORARY", "DIGITAL"]
+    print("  first round someone researched in each era: " + "  ".join(
+        f"{e[:4]}: {statistics.median(r['era_rounds'][e] for r in results if e in r['era_rounds']):.0f}"
+        f" ({sum(e in r['era_rounds'] for r in results)})" for e in eras if any(e in r['era_rounds'] for r in results)))
+    print(f"  technologies at the end: best median {statistics.median(r['techs'][-1] for r in results):.0f}, "
+          f"worst median {statistics.median(r['techs'][0] for r in results):.0f}")
     print(f"  most companies controlled: median {statistics.median(r['best_controls'] for r in results):.0f} "
           f"of {args.bots - 1}  ·  games with an investor: {sum(r['investors'] > 0 for r in results)}")
 

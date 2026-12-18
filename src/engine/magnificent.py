@@ -11,6 +11,11 @@ a lot and give boosts to their owner (like the wonders of the world).
     MANPOWER: +n manpower per turn
     BUY: pays x less when buying; SELL: gets x more when selling
     DEFENSE: sabotages against the owner succeed x less often
+    RESEARCH: +x technology points of the owner's research buildings
+    TECH: +n technology points per turn
+    EXPAND: expanding plots costs x less
+    SABOTAGE: (technologies) lets the owner sabotage other companies
+  The same effects are used by technologies (engine/technology.py).
 - Sabotage: it isn't instant. It costs a lot, takes SABOTAGE_ROUNDS rounds
   and the owner knows who and when, so it can buy protection meanwhile.
   Protection levels are permanent; the chance of success goes down with
@@ -43,7 +48,8 @@ MAX_PROTECTION = len(PROTECTION_CHANCES) - 1
 # What each protection level costs, as a part of the value of its materials
 PROTECTION_COST_SHARES = [0.06, 0.10, 0.15, 0.20]
 
-EFFECT_NAMES = ("PRIMARY", "SECONDARY", "TERTIARY", "ALL", "MANPOWER", "BUY", "SELL", "DEFENSE")
+EFFECT_NAMES = ("PRIMARY", "SECONDARY", "TERTIARY", "RESEARCH", "ALL", "MANPOWER", "BUY", "SELL", "DEFENSE",
+                "TECH", "EXPAND", "SABOTAGE")
 
 
 @dataclass
@@ -54,6 +60,9 @@ class Effects:
     buy: float = 0.0
     sell: float = 0.0
     defense: float = 0.0
+    tech: int = 0           # technology points per turn
+    expand: float = 0.0     # plot expansions cost x less
+    sabotage: bool = False  # can sabotage other companies
 
     def add(self, other: "Effects") -> None:
         for key, value in other.production.items():
@@ -63,6 +72,9 @@ class Effects:
         self.sell += other.sell
         # Defenses multiply: two of 50% leave 25% of the chance
         self.defense = 1 - (1 - self.defense) * (1 - other.defense)
+        self.tech += other.tech
+        self.expand = 1 - (1 - self.expand) * (1 - other.expand)
+        self.sabotage = self.sabotage or other.sabotage
 
     def production_for(self, category: BuildingCategory) -> float:
         return self.production.get(category, 0.0) + self.production.get("ALL", 0.0)
@@ -73,6 +85,8 @@ class Effects:
         for key, value in self.production.items():
             what = "all your buildings" if key == "ALL" else f"your {key.label.lower()} buildings"
             lines.append(f"+{round(value * 100)}% production of {what}")
+        if self.tech:
+            lines.append(f"+{self.tech} technology points per turn")
         if self.manpower:
             lines.append(f"+{self.manpower} manpower per turn")
         if self.buy:
@@ -81,23 +95,32 @@ class Effects:
             lines.append(f"You get {round(self.sell * 100)}% more when selling")
         if self.defense:
             lines.append(f"Sabotages against you succeed {round(self.defense * 100)}% less often")
+        if self.expand:
+            lines.append(f"Expanding your plots costs {round(self.expand * 100)}% less")
+        if self.sabotage:
+            lines.append("You can sabotage other companies' buildings")
         return lines
 
 
-def _parse_effects(text: str, name: str) -> Effects:
+def parse_effects(text: str, name: str, source: str = "magnificent.csv") -> Effects:
+    """Read an Effects cell, e.g. "[(PRIMARY, 0.1), (TECH, 3)]"."""
     effects = Effects()
     for key, number in _PAIR.findall(text):
         key = key.strip().upper()
         if key not in EFFECT_NAMES:
-            raise ValueError(f"magnificent.csv, '{name}': unknown effect '{key}'. "
+            raise ValueError(f"{source}, '{name}': unknown effect '{key}'. "
                              f"Use one of {', '.join(EFFECT_NAMES)}")
         value = float(number)
-        if key in ("PRIMARY", "SECONDARY", "TERTIARY"):
+        if key in ("PRIMARY", "SECONDARY", "TERTIARY", "RESEARCH"):
             effects.production[BuildingCategory[key]] = value
         elif key == "ALL":
             effects.production["ALL"] = value
         elif key == "MANPOWER":
             effects.manpower = int(value)
+        elif key == "TECH":
+            effects.tech = int(value)
+        elif key == "SABOTAGE":
+            effects.sabotage = value > 0
         else:
             setattr(effects, key.lower(), value)
     return effects
@@ -115,7 +138,7 @@ def load_effects() -> dict[BuildingType, Effects]:
             building_type = BUILDINGS[member]
             if not building_type.is_magnificent:
                 raise ValueError(f"magnificent.csv: '{name}' isn't MAGNIFICENT in buildings.csv")
-            effects[building_type] = _parse_effects(row["Effects"] or "", name)
+            effects[building_type] = parse_effects(row["Effects"] or "", name)
     missing = [t.name for t in BUILDINGS.values() if t.is_magnificent and t not in effects]
     if missing:
         raise ValueError(f"magnificent.csv is missing: {missing}")

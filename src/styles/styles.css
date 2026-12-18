@@ -791,7 +791,8 @@ PrepareSabotageDialog {
 
 /* Hire workers and bank boxes (turn screen): above the action buttons */
 #hire_box,
-#bank_box {
+#bank_box,
+#fund_box {
     height: auto;
     background: $background;
     border-left: tall $primary;
@@ -811,4 +812,76 @@ PrepareSabotageDialog {
 #create_game_form #magnificent_choice Checkbox {
     height: 1;
     margin: 0;
+}
+
+/* ---------- Technologies screen ---------- */
+
+/* The tree (ui/tech_tree.py): one big drawing that scrolls both ways */
+#tech_tree_scroll {
+    height: 1fr;
+    margin: 1 2 0 2;
+    overflow: auto auto;
+    background: $background;
+    border: round $secondary;
+    border-title-color: $accent;
+    border-title-style: bold;
+}
+
+
+#tech_detail {
+    height: auto;
+    max-height: 14;
+    padding: 1 2 0 2;
+}
+
+.tech_card {
+    border-left: tall $panel-lighten-2;
+}
+
+.tech_card.researched {
+    border-left: tall $success;
+}
+
+.tech_card.researched .plot_name {
+    color: $text-muted;
+}
+
+.tech_card.researching {
+    border-left: tall $accent;
+    background: $accent 12%;
+}
+
+.tech_card.available {
+    border-left: tall $primary;
+}
+
+.tech_card.locked .plot_name {
+    color: $text-muted;
+}
+
+
+/* Research button of the selected technology: full size, on the right,
+   with the hint ("About n turns...") centered next to it */
+#tech_research {
+    width: 24;
+    margin-left: 2;
+}
+
+#tech_detail_card .plot_footer .plot_resources {
+    height: 3;
+    content-align: left middle;
+}
+
+/* "Gives:" with its lines aligned to the right of the label */
+.tech_gives {
+    height: auto;
+}
+
+.tech_gives_label {
+    width: 11;
+}
+
+/* Fund research (technologies screen): between the points line and the tree */
+#fund_box {
+    margin: 0 3;
 }

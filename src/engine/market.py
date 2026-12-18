@@ -122,6 +122,8 @@ class Market:
 
         # ---- Interior ----
         # Oldest listings first: buyers take from the oldest ones
+        # Changes every time prices change (see Building.materials_value)
+        self.version = 0
         self.listings: list[Listing] = []
 
     # ---------- Exterior ----------
@@ -140,6 +142,7 @@ class Market:
         """Move every cycle one round and set the new exterior prices.
         Called at the start of each round."""
         self.market_cycle.step()
+        self.version += 1   # cached values at the old prices are old now
         for good in GameGoodType:
             self.cycles[good].step()
             self.noise[good] = self.rng.uniform(1 - NOISE, 1 + NOISE)

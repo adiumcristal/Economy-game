@@ -1,0 +1,47 @@
+Name,Era,Cost,Requires,Buildings,Goods,Effects
+Fishing,ANCIENT,20,,Fishery,FISH,
+Baking,ANCIENT,20,,Bakery,BREAD,
+Animal Husbandry,ANCIENT,40,,Ranch,MEAT; LEATHER,
+Writing,ANCIENT,40,,Paper Mill; Library,PAPER,"[(TECH, 1)]"
+Masonry,ANCIENT,20,,,,"[(MANPOWER, 20), (EXPAND, 0.1)]"
+Weaving,ANCIENT,50,Animal Husbandry,Tailor,CLOTHES,
+Brewing,ANCIENT,50,Baking,Brewery,BEER,
+Irrigation,ANCIENT,50,Fishing; Masonry,,,"[(PRIMARY, 0.05)]"
+Mining,MEDIEVAL,100,Masonry,Coal Mine; Iron Mine,COAL; IRON,
+Metallurgy,MEDIEVAL,150,Mining,Steel Factory,STEEL,
+Guilds,MEDIEVAL,120,Weaving; Brewing,,,"[(BUY, 0.03), (SELL, 0.03)]"
+Printing,MEDIEVAL,160,Writing; Metallurgy,Printing Press,BOOKS,"[(TECH, 2)]"
+Carpentry,MEDIEVAL,140,Metallurgy,Carpenter,FURNITURE,
+Glassmaking,MEDIEVAL,180,Metallurgy,Glassworks,GLASS; SAND,
+Universities,MEDIEVAL,210,Printing; Glassmaking; Baking,University,,"[(TECH, 2)]"
+Espionage,MEDIEVAL,150,Guilds,,,"[(SABOTAGE, 1)]"
+Crop Rotation,MEDIEVAL,190,Irrigation,,,"[(PRIMARY, 0.1)]"
+Viticulture,MEDIEVAL,140,Brewing,Vineyard,WINE,
+Scientific Method,MEDIEVAL,250,Universities,,,"[(TECH, 3), (RESEARCH, 0.15)]"
+Industrialization,MODERN,480,Metallurgy; Mining,Tool Factory,DRILL,"[(SECONDARY, 0.1)]"
+Banking,MODERN,450,Guilds; Carpentry,Grand Bazaar,,"[(SELL, 0.05)]"
+Chemistry,MODERN,510,Glassmaking; Universities,Chemical Plant; Laboratory,CHEMICALS,"[(TECH, 3)]"
+Fortification,MODERN,420,Industrialization,Iron Citadel,,"[(DEFENSE, 0.15)]"
+Electricity,MODERN,580,Industrialization; Chemistry,Copper Mine,COPPER,"[(ALL, 0.05)]"
+Pharmacology,MODERN,480,Chemistry,Pharma Lab,MEDICINE,
+Goldsmithing,MODERN,450,Glassmaking; Industrialization,Jeweler,GOLD; DIAMOND; JEWELRY,
+Fertilizers,MODERN,450,Chemistry; Crop Rotation,,,"[(PRIMARY, 0.1)]"
+Concrete,MODERN,440,Industrialization,Cement Plant,CEMENT,"[(EXPAND, 0.15)]"
+Textile Industry,MODERN,480,Weaving; Industrialization,Cotton Farm; Textile Mill,COTTON; FABRIC,
+Petroleum,CONTEMPORARY,1400,Industrialization; Chemistry,Oil Well; Plastics Factory,OIL; PLASTIC,
+Electronics,CONTEMPORARY,1800,Electricity; Goldsmithing,Electronics Factory,ELECTRONICS,"[(TECH, 5)]"
+Precision Mechanics,CONTEMPORARY,1300,Goldsmithing,Watchmaker,WATCHES,"[(TERTIARY, 0.1)]"
+Stock Market,CONTEMPORARY,1600,Banking; Goldsmithing,World Stock Exchange,,"[(BUY, 0.05)]"
+Hydraulic Engineering,CONTEMPORARY,1500,Electricity; Irrigation,Grand Dam; Inter-Ocean Canal,,"[(MANPOWER, 60)]"
+Hydroponics,CONTEMPORARY,1400,Fertilizers; Pharmacology,Vertical Farm; Royal Botanical Gardens,,
+Counterintelligence,CONTEMPORARY,1200,Espionage; Electricity,,,"[(DEFENSE, 0.3)]"
+Automobiles,CONTEMPORARY,1620,Petroleum; Electronics; Concrete; Textile Industry,Car Factory,CARS,
+Mass Media,CONTEMPORARY,1380,Printing; Electronics,,,"[(SELL, 0.05), (TECH, 4)]"
+Computing,DIGITAL,4500,Electronics; Petroleum,Software Studio,SOFTWARE,"[(TECH, 8)]"
+Supercomputing,DIGITAL,5500,Computing,Research Center,,"[(RESEARCH, 0.25)]"
+Internet,DIGITAL,5500,Computing; Stock Market,,,"[(BUY, 0.05), (SELL, 0.05)]"
+Space Program,DIGITAL,6500,Computing; Hydraulic Engineering,Space Launch Center,,
+Biotechnology,DIGITAL,5000,Computing; Hydroponics,Global Research Institute,,"[(PRIMARY, 0.15)]"
+Automation,DIGITAL,6000,Computing; Precision Mechanics,,,"[(MANPOWER, 100), (SECONDARY, 0.1), (TERTIARY, 0.1)]"
+Robotics,DIGITAL,5750,Automation; Concrete,Robotics Factory,ROBOTS,"[(MANPOWER, 150)]"
+Technological Singularity,DIGITAL,15000,Supercomputing; Internet; Space Program; Biotechnology; Automation; Robotics,,,
